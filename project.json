@@ -1,0 +1,79 @@
+{
+	"contentrating" : "Everyone",
+	"description" : "A spiral galaxy drawn entirely with ASCII characters, in real time (WebGL 2). It reacts to your music and mouse, and shifts with the time of day. Hold the mouse button to open a black hole. Two scenes: a landscape with water reflections (default), or deep space only. Code made with AI tools.\n\nUna galaxia espiral dibujada solo con caracteres ASCII, en tiempo real. Reacciona a la música, al mouse y a la hora. Mantené apretado el mouse para abrir un agujero negro. Dos escenas: con agua y reflejos (principal) o solo espacio. Código hecho con herramientas de IA.",
+	"file" : "index.html",
+	"general" : 
+	{
+		"properties" : 
+		{
+			"escena" : 
+			{
+				"index" : 2,
+				"options" : 
+				[
+					{
+						"label" : "Landscape with water",
+						"value" : "paisaje"
+					},
+					{
+						"label" : "Deep space",
+						"value" : "espacio"
+					}
+				],
+				"order" : 102,
+				"text" : "Scene",
+				"type" : "combo",
+				"value" : "paisaje"
+			},
+			"modo" : 
+			{
+				"index" : 0,
+				"options" : 
+				[
+					{
+						"label" : "Ultra (60 FPS)",
+						"value" : "ultra"
+					},
+					{
+						"label" : "Power saving (30 FPS)",
+						"value" : "ahorro"
+					}
+				],
+				"order" : 100,
+				"text" : "Performance",
+				"type" : "combo",
+				"value" : "ultra"
+			},
+			"musica" : 
+			{
+				"editable" : true,
+				"fraction" : false,
+				"index" : 1,
+				"max" : 100,
+				"min" : 0,
+				"order" : 101,
+				"step" : 1,
+				"text" : "Music reaction",
+				"type" : "slider",
+				"value" : 100
+			},
+			"schemecolor" : 
+			{
+				"order" : 0,
+				"text" : "ui_browse_properties_scheme_color",
+				"type" : "color",
+				"value" : "0.082 0.059 0.157"
+			}
+		},
+		"supportsaudioprocessing" : true
+	},
+	"preview" : "preview.gif",
+	"ratingsex" : "none",
+	"ratingviolence" : "none",
+	"tags" : [ "Abstract" ],
+	"title" : "ASCII Galaxy",
+	"type" : "web",
+	"version" : 1,
+	"workshopid" : "3856676393",
+	"workshopurl" : "steam://url/CommunityFilePage/3856676393"
+}

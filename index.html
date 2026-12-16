@@ -1,0 +1,1882 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Galaxy</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #150f28;
+               user-select: none; -webkit-user-select: none; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+  #dbg { position: fixed; left: 12px; bottom: 12px; padding: 7px 11px; display: none; white-space: pre;
+         font: 12px/1.4 Consolas, "Cascadia Mono", monospace; color: #a8c7fa;
+         background: rgba(21, 15, 40, .86); border: 1px solid #673b8f; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="gl" aria-label="Galaxia espiral en caracteres ASCII"></canvas>
+<div id="dbg"></div>
+<script>
+// ASCII galaxia fusion: la galaxia de Astra, el agujero negro, la gravedad y el agua de Carbon,
+// y la música de Fable llevada a la forma y al movimiento. Todo se dibuja con glifos.
+(() => {
+  'use strict';
+
+  // ------------------------------------------------------------------ parámetros
+  const qs = new URLSearchParams(location.search);
+  const clamp = (v, a, b) => (v < a ? a : (v > b ? b : v));
+  const num = (k, d) => { const v = parseFloat(qs.get(k)); return Number.isFinite(v) ? v : d; };
+  const TAU = Math.PI * 2;
+
+  const forced = {
+    modo: ['ultra', 'ahorro'].includes((qs.get('modo') || '').toLowerCase()),
+    escena: ['espacio', 'paisaje'].includes((qs.get('escena') || '').toLowerCase()),
+    musica: qs.has('musica') && Number.isFinite(parseFloat(qs.get('musica'))),
+  };
+  const state = {
+    modo: (qs.get('modo') || '').toLowerCase() === 'ahorro' ? 'ahorro' : 'ultra',
+    fpsForced: qs.get('fps') === '30' ? 30 : (qs.get('fps') === '60' ? 60 : 0),
+    escena: (qs.get('escena') || '').toLowerCase() === 'espacio' ? 'espacio' : 'paisaje',
+    musica: clamp(num('musica', 100), 0, 100),
+    audioDemo: qs.get('audio') === 'demo',
+    debug: qs.get('debug') === '1',
+    hold: qs.get('hold') === '1',                      // congela el giro (capturas)
+    hour: qs.has('hora') ? num('hora', NaN) : num('hour', NaN),
+    mouse: qs.get('mouse') !== '0',
+    meteor: qs.get('meteor'),                           // 0 = sin fugaces al azar, 1 = una enseguida
+    vol: Math.max(0, num('vol', 1)),                    // volumen del audio de demo
+    view: qs.get('ver') === 'disco' ? 1 : (qs.get('ver') === 'luz' ? 2 : 0),            // depuración: el disco horneado, de frente
+    paused: false,
+    hidden: document.hidden,
+  };
+  const targetFps = () => state.fpsForced || (state.modo === 'ahorro' ? 30 : 60);
+
+  const dbg = document.getElementById('dbg');
+  const canvas = document.getElementById('gl');
+  const stats = { fps: 0, frameMs: 0, gpuMs: -1, frames: 0, width: 0, height: 0, cols: 0, rows: 0,
+                  renderer: '', error: null };
+  const api = window.__fusion = { stats };
+  function fail(msg) {
+    stats.error = String(msg);
+    dbg.style.display = 'block';
+    dbg.textContent = 'ASCII galaxia fusion: ' + msg;
+  }
+
+  const gl = canvas.getContext('webgl2', {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    powerPreference: 'high-performance', preserveDrawingBuffer: false,
+  });
+  if (!gl) { fail('hace falta WebGL 2'); return; }
+  const extFloat = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
+  const extTimer = state.debug ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null;
+  const extInfo = gl.getExtension('WEBGL_debug_renderer_info');
+  if (extInfo) stats.renderer = gl.getParameter(extInfo.UNMASKED_RENDERER_WEBGL) || '';
+
+  // ------------------------------------------------------------------ shaders
+  const VS = `#version 300 es
+  void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+  }`;
+
+  // Paleta y ruido de Astra: una textura de 256x256 con interpolación suave.
+  const COMMON = `
+  uniform sampler2D uNoise;
+  const vec3 violet = vec3(103., 59., 143.) / 255.;
+  const vec3 purple = vec3(106., 49., 129.) / 255.;
+  const vec3 blue = vec3(75., 153., 210.) / 255.;
+  const vec3 lilac = vec3(195., 139., 255.) / 255.;      // violeta principal del tema Dusk (#c38bff)
+  const vec3 ice = vec3(168., 199., 250.) / 255.;
+  const vec3 amber = vec3(255., 217., 160.) / 255.;
+  const vec3 peach = vec3(255., 176., 138.) / 255.;
+  mat2 turn(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
+  float noise(vec2 p) {
+    vec2 f = fract(p);
+    return texture(uNoise, (floor(p) + f * f * (3. - 2. * f) + .5) / 256.).r;
+  }
+  float fbm(vec2 p) {
+    float n = 0., w = .52;
+    for (int i = 0; i < 6; i++) { n += w * noise(p); p = mat2(1.65, 1.23, -1.23, 1.65) * p + 11.; w *= .5; }
+    return n;
+  }
+  float fbm3(vec2 p) {
+    float n = 0., w = .56;
+    for (int i = 0; i < 3; i++) { n += w * noise(p); p = mat2(1.65, 1.23, -1.23, 1.65) * p + 11.; w *= .5; }
+    return n;
+  }
+  `;
+
+  // Horneado (una sola vez): el disco visto de frente, con la técnica de Astra (se hornea y después se
+  // proyecta en tres estratos) y la luz de una galaxia real: disco viejo color crema, brazos azules de
+  // estrellas jóvenes que se abren y se ramifican, nudos rosados de hidrógeno, cúmulos sueltos y vetas
+  // de polvo. RGB = raíz de la luz, A = profundidad óptica del polvo (la mitad).
+  const FS_BAKE = `#version 300 es
+  precision highp float;
+  precision highp sampler2D;
+  out vec4 color;
+  uniform vec2 uSize;
+  ${COMMON}
+  vec4 rnd4(vec2 cell) { return texture(uNoise, (mod(cell, 256.) + .5) / 256.); }
+  float wrapPi(float a) { return mod(a + 3.14159265, 6.2831853) - 3.14159265; }
+  // perfil de un brazo: borde interno neto (donde se apila el gas) y caída lenta hacia afuera
+  float armProfile(float d, float inner, float outer) { float w = d < 0. ? inner : outer; return exp(-d * d / (w * w)); }
+  // nudos sueltos en una grilla: devuelve su luz; prob decide cuántas casillas se encienden
+  float knots(vec2 g, float prob, float size) {
+    vec4 h = rnd4(floor(g));
+    vec2 v = fract(g) - (.3 + .4 * h.xy);
+    float rad = size * (.55 + .9 * h.z);
+    return step(1. - prob, h.w) * exp(-dot(v, v) / (rad * rad));
+  }
+  void main() {
+    vec2 uv = gl_FragCoord.xy / uSize;
+    vec2 p = uv * 2. - 1.;
+    float r = length(p);
+    if (r > 1.) { color = vec4(0.); return; }
+    float th = atan(p.y, p.x);
+    float lr = log(.06 + r);
+    float w1 = fbm(p * 1.6 + 3.1), w2 = fbm(p * 4.3 + 17.), w3 = fbm(p * 9. + 41.);
+    // cerca del núcleo la espiral es limpia; el desorden crece hacia afuera
+    float mess = smoothstep(.10, .50, r);
+    // marcos desenrollados: a lo largo de los brazos (paso abierto, como M51 o NGC 1232) y de las ramas
+    vec2 curl = turn(3.1 * lr) * p;
+    vec2 spurF = turn(1.5 * lr) * p;
+    // dos brazos principales que nacen del bulbo; hacia afuera se suma un patrón de tres: los brazos se bifurcan
+    float d = wrapPi(2. * atan(curl.y, curl.x) + 1.5 + mess * (2.6 * (w1 - .5) + 1.2 * (w2 - .5)));
+    float dB = wrapPi(3. * (th + 2.3 * lr) + 2. + 5. * (w1 - .5) + 1.6 * (w2 - .5));
+    float wB = smoothstep(.34, .74, r) * .80;
+    float arm = armProfile(d, .40, .98);
+    float armB = armProfile(dB, .40, .92) * wB;
+    float arms = arm + armB * (1. - arm);
+    // borde irregular: el disco no termina en una elipse perfecta
+    float edge = r + .24 * (w1 - .5) + .10 * (w2 - .5);
+    float fall = 1. - smoothstep(.46, .97, edge);
+    float inner = smoothstep(.09, .25, r);
+
+    // estrellas jóvenes: grumos y hebras, nada uniforme
+    float clump = pow(clamp(fbm(p * 7. + 5.) * 1.75, 0., 1.6), 3.);
+    float fine = fbm(curl * 24. + 8.);
+    float flocc = pow(fbm(curl * vec2(5.5, 2.4) + 61.) * 1.5, 3.);
+    float knotty = fbm(p * 21. + 31.);
+    float young = (arms + .12 * flocc * (1. - arms)) * fall * inner * (.28 + .64 * clump) * (.35 + 1.3 * fine) * (.45 + 1.1 * knotty) * (1.2 - .55 * r);
+    // ramas que salen del brazo hacia afuera
+    float sp = pow(1. - abs(2. * fbm(spurF * vec2(6., 17.) + 21.) - 1.), 4.);
+    young += sp * exp(-pow((d - 1.35) / 1.1, 2.)) * fall * inner * .26 * (.35 + clump);
+
+    // estrellas viejas: disco interno dorado que sigue a los brazos, y bulbo compacto
+    float old = (exp(-r * 10.) + .30 * exp(-r * 3.5)) * (.40 + .60 * arms) * (.80 + .40 * w2) * fall + .010 * fall * arms;
+    float bulge = exp(-pow(r / .040, .9));
+
+    // regiones de hidrógeno (rosadas): racimos chicos de distinto tamaño, pegados al borde interno de los
+    // brazos (entre la veta de polvo y la cresta) y alineados a lo largo de ellos; fuera de esa franja no hay
+    float hEdge = max(armProfile(d + .36, .17, .24), armProfile(dB + .36, .17, .24) * wB);
+    float bead = smoothstep(.44, .62, fbm(curl * 8.5 + 13.));              // tramos del brazo con formación estelar
+    float beadBig = smoothstep(.53, .68, fbm(curl * 4.3 + 57.));           // pocos complejos grandes
+    float pH = hEdge * fall * inner;
+    float hii = .85 * knots(p * 104. + 3., pH * bead * .80, .30)             // granos de una celda
+              + knots(p * 61. + 37., pH * bead * .50, .30)                   // nudos medianos
+              + 1.15 * knots(p * 29. + 91., pH * beadBig * .55, .27) * (.45 + 1.1 * noise(p * 150. + 7.));   // complejos, de borde roto
+    float pC = clamp((young * 1.6 + .05 * fall * inner) * (.5 + w3), 0., .7);
+    float clusters = knots(p * 97. + 11., pC, .26) + knots(p * 61. + 71., pC * .6, .22);
+
+    // polvo: vetas curvas en el borde interno de cada brazo, que entran en espiral hasta el bulbo; hacia
+    // afuera se cortan y se deshilachan, con plumas y manchas
+    float ridged = 1. - abs(2. * fbm(curl * vec2(9., 13.) + 3.) - 1.);
+    // cerca del bulbo las vetas son finas, tenues y cortadas: lo cruzan por delante, no lo rodean como un aro
+    float laneIn = smoothstep(.12, .30, r);
+    const float LR0 = -1.139;                                             // log(.06 + .26)
+    vec2 curlL = turn(3.1 * (max(lr, LR0) + .50 * min(lr - LR0, 0.))) * p;
+    float dL = wrapPi(2. * atan(curlL.y, curlL.x) + 1.5 + mess * (2.6 * (w1 - .5) + 1.2 * (w2 - .5)));
+    float lane = exp(-pow((dL + .92 + .5 * mess * (w3 - .5)) / mix(.10, .22, laneIn), 2.)) + exp(-pow((dB + .86) / .24, 2.)) * wB;
+    lane *= mix(.62 * (.35 + .65 * smoothstep(.36, .60, fbm(curlL * vec2(5., 11.) + 19.))), 1., laneIn);
+    float discGas = smoothstep(.050, .12, r) * (1. - smoothstep(.52, .93, edge));
+    float patchy = mix(1., smoothstep(.36, .60, fbm(curl * vec2(3., 6.5) + 77.)), mess);
+    float tau = lane * mix(.50, .12 + 1.15 * pow(ridged, 3.2), mess) * (.25 + .95 * patchy) * discGas * (1. - .5 * smoothstep(.45, .85, r));
+    float feather = pow(1. - abs(2. * fbm(spurF * vec2(7., 22.) + 9.) - 1.), 7.);
+    tau += feather * smoothstep(-.7, .3, d) * (1. - smoothstep(1.2, 2.6, d)) * .60 * discGas * mess;
+    tau += pow(w3 * 1.25, 3.) * .40 * arms * discGas * mess;
+
+    // paleta Dusk: brazos violeta y lavanda, nudos magenta rosa, celeste solo como acento frío en las
+    // puntas de los brazos y en cúmulos jóvenes, núcleo de oro a durazno
+    const vec3 cGold = vec3(1.00, .80, .46), cSalmon = vec3(1.00, .68, .50), cCore = vec3(1.00, .86, .58), cYoung = vec3(.66, .36, 1.00),
+               cHot = vec3(.82, .72, 1.00), cHII = vec3(1.00, .36, .78), cHalo = vec3(.42, .28, .85),
+               cTipA = vec3(.36, .62, 1.00), cTipB = vec3(.62, .82, 1.00), cStar = vec3(.56, .78, 1.00);
+    float tip = smoothstep(.58, .92, r + .16 * (w1 - .5)) * .62;
+    vec3 light = mix(cGold, cSalmon, smoothstep(.06, .32, r)) * old * .50 + cCore * (bulge * 1.25 + exp(-r * r * 2500.) * 1.5);
+    light += mix(mix(cYoung, cTipA, tip), mix(cHot, cTipB, tip), smoothstep(.40, 1.6, young)) * young * 1.45;
+    light += cHalo * .014 * fall * (.55 + .9 * w2);
+    // el disco entre los brazos no es negro: un fondo tenue de estrellas, contra el que el polvo se ve marrón
+    light += mix(vec3(.98, .68, .52), vec3(.62, .46, .96), smoothstep(.14, .40, r)) * exp(-r * 2.3) * .17 * fall * inner * (1. - .5 * arms) * (.7 + .6 * w3);
+    // grano estelar: la luz difusa está hecha de puntos
+    float grains = noise(p * 450.);
+    light *= .78 + .30 * grains + 1.5 * smoothstep(.80, .98, grains);
+    light += (cHII * hii * .90 + vec3(1., .74, .92) * hii * hii * .28) * (.6 + .4 * fall);
+    light += mix(vec3(.90, .80, 1.), cStar, smoothstep(.38, .78, r)) * clusters * 1.35;
+    light *= 1. - smoothstep(.90, 1., r);
+    color = vec4(sqrt(max(light, vec3(0.)) * .25), clamp(tau * .5, 0., 1.));
+  }`;
+
+  // Pasada 1: la escena, un texel por celda de texto (HDR). En alfa viaja el glifo pedido.
+  const FS_SCENE = `#version 300 es
+  precision highp float;
+  precision highp sampler2D;
+  out vec4 fragColor;
+
+  uniform vec2 uRes;          // lienzo en px
+  uniform vec2 uCell;         // celda en px
+  uniform vec2 uGrid;         // columnas, filas
+  uniform float uT;           // segundos, envuelto cada hora
+  uniform vec4 uDrift;        // xy = deriva circular de las nubes, zw = corrimiento del mar (mod 256)
+  uniform mat2 uRot;          // giro del disco
+  uniform mat2 uRotCore;      // giro de la espiral del núcleo
+  uniform float uNight;
+  uniform float uScn;         // 1 = con paisaje, 0 = solo espacio
+  uniform float uTilt;
+  uniform float uView;
+  uniform vec4 uGal;          // centro (uv), eje mayor, inclinación
+  uniform vec3 uMouse;        // uv, activo
+  uniform vec2 uPar;
+  uniform vec4 uAudio;        // graves, medios, agudos, destello
+  uniform vec4 uMus;          // golpe, tensión, drop, energía
+  uniform vec4 uBeat;         // dos crestas: radio y amplitud
+  uniform vec4 uShock;        // onda del drop: radio, amplitud; anillos de la subida: fase, amplitud
+  uniform vec2 uLag;          // graves demorados, pulso lento
+  uniform vec4 uBh;           // centro uv, radio base, presencia
+  uniform vec4 uBhExtra;      // giro del disco, radio con latido, radio y amplitud de la onda
+  uniform vec4 uWaves[4];
+  uniform vec4 uMeteors[4];
+  uniform vec4 uTrail[48];
+  uniform int uTrailCount;
+  uniform sampler2D uDisc;
+  uniform sampler2D uDiscMip;
+  ${COMMON}
+
+  // Tonos apagados de Carbon para el agujero negro y la costa.
+  const vec3 C_BG0 = vec3(0.082, 0.059, 0.157);
+  const vec3 C_BG1 = vec3(0.153, 0.122, 0.239);
+  const vec3 C_VIO1 = vec3(0.455, 0.225, 0.555);
+  const vec3 C_VIO2 = vec3(0.435, 0.265, 0.600);
+  const vec3 C_BLUE = vec3(0.310, 0.615, 0.840);
+  const vec3 C_LBLUE = vec3(0.615, 0.745, 0.945);
+  const vec3 C_GOLD = vec3(0.935, 0.765, 0.525);
+  const vec3 C_PEACH = vec3(0.930, 0.625, 0.465);
+  const vec3 C_ORANGE = vec3(0.920, 0.430, 0.185);
+  const vec3 C_WWHITE = vec3(0.945, 0.825, 0.620);
+
+  const vec3 DUST = vec3(.70, 1., 1.38);   // el polvo tapa más el azul que el rojo: contra el bulbo queda marrón
+  const float GAL_GAIN = 1.30;
+
+  // Glifos que la escena puede pedir (alfa = código / 64).
+  const float G_SLASH = 1., G_BACK = 2., G_DASH = 3., G_PIPE = 4., G_PLUS = 5., G_STAR = 6., G_DOT = 7.,
+              G_POINT = 8., G_TILDE = 9., G_CARET = 10., G_EQUAL = 11., G_COLON = 12., G_RING = 13., G_X = 14.;
+
+  float hash21(vec2 p) {
+    p += vec2(37.17, 91.53);
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  vec2 hash22(vec2 p) {
+    p += vec2(19.41, 73.89);
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+  }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
+  }
+  const mat2 OCT_ROT = mat2(0.80, -0.60, 0.60, 0.80);
+  float fbm4(vec2 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = OCT_ROT * p * 2.03 + vec2(13.7, 29.1); a *= 0.5; }
+    return s;
+  }
+  mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+  float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+  // Fase de un ciclo de f rad/s con un número entero de vueltas por hora: el reinicio del reloj no salta.
+  float cyc(float f) { return uT * floor(f * 572.957795 + .5) / 572.957795; }
+
+  // Estrellas alineadas a las celdas: cada una es un glifo; las grandes llevan destello en cruz,
+  // y la cruz se alarga con su banda de la música.
+  vec3 starLayer(vec2 sc, float G, float dens, float flare, float seed, float aud, float stretch, out float code) {
+    code = 0.;
+    vec3 acc = vec3(0.);
+    vec2 id0 = floor(sc / G);
+    int rad = flare > .5 ? 1 : 0;
+    for (int j = -rad; j <= rad; j++) for (int i = -rad; i <= rad; i++) {
+      vec2 id = id0 + vec2(float(i), float(j));
+      if (hash21(id + seed) > dens) continue;
+      vec2 rnd = hash22(id + seed * 1.7 + 3.);
+      vec2 sp = id * G + floor(rnd * G) + .5;
+      vec2 dl = abs(sc - sp);
+      float m = hash21(id + seed + 9.4); m = m * m;
+      float L = floor(m * flare + .35);
+      vec2 tent = max(vec2(0.), 1. - dl);
+      float b = tent.x * tent.y;
+      float c = 0.;
+      if (L > .5) {
+        float reach = L + 1. + stretch * (1. + .5 * L);
+        vec2 fl = max(vec2(0.), 1. - dl / reach);
+        float ax = tent.y * fl.x, ay = tent.x * fl.y;
+        float arms = max(ax * ax, ay * ay) * .85;
+        if (b > .45) c = G_PLUS; else if (arms > b) c = ax > ay ? G_DASH : G_PIPE;
+        b = max(b, arms);
+      } else if (b > .5 && m > .30) c = m > .62 ? G_STAR : G_PLUS;
+      if (b <= 0.) continue;
+      float tw = .60 + .40 * sin(cyc(.5 + 2.8 * rnd.x) + rnd.y * 60.);
+      tw *= 1. + aud * (.30 + .70 * rnd.y) * (.55 + .45 * sin(cyc(1.3 + 2.1 * rnd.x) + rnd.y * 40.));
+      vec3 tint = mix(vec3(.89, .75, 1.), vec3(.93, .90, 1.), rnd.x);
+      tint = mix(tint, vec3(.56, .78, 1.), step(.80, fract(rnd.x * 7.3)));
+      tint = mix(tint, vec3(1.), step(.965, rnd.x));
+      tint = mix(tint, amber, step(.82, rnd.y));
+      float lum = b * (.30 + .70 * m) * tw;
+      acc += tint * lum;
+      if (c > 0. && lum > .10) code = c;
+    }
+    return acc;
+  }
+
+  // Cúmulo globular (Carbon): núcleo cálido y estrellas resueltas que chispean con los agudos.
+  vec3 globular(vec2 p, vec2 center, float radius, float high, float seed) {
+    vec2 d = p - center;
+    float r = length(d);
+    if (r > radius * 3.1) return vec3(0.);
+    float nr = r / radius;
+    float core = 1.0 / pow(1.0 + nr * nr * 7.2, 1.52);
+    vec2 sp = d * 215.0 + seed * 13.0;
+    vec2 sf = fract(sp) - 0.5;
+    float sr = hash21(floor(sp));
+    float star = step(1.0 - exp(-nr * 1.62) * 0.74, sr) * exp(-dot(sf, sf) * 20.0);
+    float spark = 0.84 + 0.36 * sin(cyc(2.4) + sr * 31.0) + high * 0.90;
+    vec3 haloCol = mix(C_BLUE, C_LBLUE, fract(sr * 7.7));
+    vec3 coreCol = mix(C_PEACH, C_GOLD, smoothstep(0.65, 0.0, nr));
+    return coreCol * core * 1.1 + haloCol * star * spark * smoothstep(2.9, 0.22, nr);
+  }
+
+  // Galaxias lejanas: el mismo disco horneado, minúsculo y casi de canto.
+  vec3 farGalaxy(vec2 pW, vec2 c, float size, float tilt, float incl, vec3 tint) {
+    vec2 pl = (turn(tilt) * (pW - c)) * vec2(1., incl) / size;
+    if (dot(pl, pl) >= 1.) return vec3(0.);
+    vec3 t = textureLod(uDiscMip, .5 + .5 * pl, log2(512. / (size * uGrid.y)) - .6).rgb;
+    return t * t * 4. * tint;
+  }
+
+  // Polvo que orbita el disco (Fable): anillos de celdas polares, más rápidos cerca del núcleo.
+  float odust(vec2 d, float K, float spd, float seed, float px) {
+    float r = length(d);
+    if (r < .09 || r > 1.25) return 0.;
+    float ring = floor(r * K), rc = (ring + .5) / K;
+    float N = floor(6.2831853 * rc * K);
+    float a = atan(d.y, d.x) + cyc(spd / (rc + .25)) - hash21(vec2(ring, seed)) * 6.2831853;
+    float u = fract(a / 6.2831853) * N;
+    float cell = floor(u);
+    float h = hash21(vec2(cell, ring) + seed);
+    if (h < .62) return 0.;
+    vec2 c = .25 + .5 * hash22(vec2(cell, ring) + seed + 5.);
+    vec2 loc = vec2((r * K - ring - c.y) / K, (u - cell - c.x) * 6.2831853 * rc / N);
+    vec2 er = d / r;
+    vec2 v = er * loc.x + vec2(-er.y, er.x) * loc.y;
+    float dist = length(vec2(v.x, v.y / uGal.w)) * uGal.z;
+    return smoothstep(px * 1.15, px * .25, dist) * (h - .62) * 2.6;
+  }
+
+  // El cielo completo en un punto del mundo (x * aspecto, y hacia arriba).
+  vec3 evalSky(vec2 pW, float aspect, vec3 aud, float ringGlow, out float code, out float galLum) {
+    code = 0.;
+    float kick = uMus.x, tension = uMus.y, drop = uMus.z;
+    // --- marco de la galaxia (Astra): y hacia abajo, q sigue el eje mayor inclinado ---
+    vec2 gC = vec2(uGal.x * aspect, uGal.y);
+    vec2 p = vec2(pW.x - gC.x, gC.y - pW.y);
+    vec2 q = turn(uTilt) * p;
+    float rP = length(q * vec2(1., uGal.w)) / uGal.z;
+    float discMask = 1. - smoothstep(.75, 1.15, rP);
+    // Música en la forma: cada golpe manda una cresta que empuja los brazos hacia afuera; en la subida,
+    // anillos que se cierran sobre el núcleo; en el drop, una onda que cruza toda la pantalla.
+    vec2 rb = (rP - uBeat.xz) / .13;
+    vec2 ce = exp(-rb * rb) * uBeat.yw;
+    float crest = (ce.x + ce.y) * discMask;
+    float ridge = dot(ce, rb) * discMask;            // frente de la cresta: claro adelante, oscuro detrás (no suma luz)
+    float tr = (rP - 1.1 * (1. - uShock.z)) / .07;
+    float gather = exp(-tr * tr) * uShock.w * discMask;
+    float sh = (rP - uShock.x) / .20;
+    float shock = exp(-sh * sh) * uShock.y;
+    p *= 1. - .052 * crest + .020 * gather - .060 * shock;
+    q = turn(uTilt) * p;
+    vec2 plane = uRot * (q * vec2(1., uGal.w)) / uGal.z;
+    rP = length(plane);
+    float radius = length(p);
+    vec2 cellW = vec2((pW.x - (gC.x - p.x) + gC.x) / aspect, gC.y - p.y) * uGrid;   // celdas del mundo, ya empujadas
+
+    // --- nubes lejanas alrededor del disco ---
+    float haze = fbm3(vec2(q.x * 2., q.y * 5.) + 14. + uDrift.xy);
+    vec2 qh = q * vec2(1.18, 3.1);
+    float halo = exp(-dot(qh, qh) * 1.65);
+    float mist = fbm(q * vec2(4., 12.) + haze * 2. - uDrift.xy * 1.7);
+    vec3 sky = violet * (.010 + .050 * haze + .10 * halo) + lilac * .022 * halo;
+    sky += mix(violet, lilac, mist * .7) * pow(mist, 3.) * halo * .95;
+    float plume = fbm(q * vec2(3., 9.) + vec2(9., haze * 3.) + uDrift.yx);
+    sky += purple * pow(plume, 3.8) * halo * 1.6;
+    sky *= 1. - .85 * (1. - smoothstep(.35, .95, rP));
+    if (uScn < .999) {
+      // solo espacio: una segunda nube, mucho más tenue, que barre el cielo de abajo
+      vec2 w = turn(.51) * vec2(pW.x - .64 * aspect, .21 - pW.y);
+      float vapor = fbm(w * vec2(3., 8.) + vec2(3.7, 7.9) + uDrift.xy * .6);
+      float kn = fbm(w * vec2(12., 23.) + vapor * 3.);
+      float arc = w.y - .52 * w.x * w.x + .39 * (vapor - .5) + .087 * (kn - .5);
+      float veil = exp(-abs(arc) * 8. - 2.1 * w.x * w.x);
+      float ridge = exp(-abs(arc + .063 * (mist - .4)) * 48.);
+      float fil = fbm(w * vec2(51., 97.) + 5. * kn);
+      vec3 cloud = mix(purple, mix(violet, lilac, .45), smoothstep(.34, .68, kn)) * (.39 * veil + .19 * ridge) * pow(fil * 1.72, 3.) * (.42 + vapor);
+      cloud += ice * veil * smoothstep(.86, .99, hash21(floor(cellW))) * .40;
+      cloud += violet * .045 * pow(haze * 1.22, 2.);
+      sky = mix(sky * .72 + cloud * .50, sky, uScn);
+    }
+    // medios: las nubes suben de brillo y de saturación, y respiran
+    float sl = dot(sky, vec3(.3, .5, .2));
+    sky = max(mix(vec3(sl), sky, 1. + .8 * aud.y + .35 * drop), 0.) * (1. + 1.1 * aud.y);
+    sky *= 1. + .117 * sin(cyc(1.18) + q.x * 6. + q.y * 4.);
+
+    // --- estrellas de tres tamaños; cada tamaño escucha su banda ---
+    float planeBand = exp(-abs(q.y) * 4.2) * exp(-abs(q.x) * 1.15);
+    float c1, c2, c3;
+    vec3 st = starLayer(cellW, 4., .14 + .16 * planeBand, 0., 11., 2.6 * aud.z * .85, 0., c1) * .50
+            + starLayer(cellW, 9., .30 + .14 * planeBand, 2.3, 47., 1.6 * aud.y * .85, .35 * aud.y + drop, c2) * 1.05
+            + starLayer(cellW, 22., .36, 5.4, 83., 2.6 * aud.x * .85, 1.4 * aud.x + 2. * drop, c3) * 1.75;
+    float starCode = max(c3, max(c2, c1));
+
+    // --- la galaxia de Astra: tres estratos del disco horneado, polvo que absorbe y dispersa ---
+    vec3 gal = vec3(0.);
+    float pulse = uLag.y;
+    if (rP < 1.02) {
+      float flow = rP * 16. - cyc(1.82);
+      float shear = (.026 * sin(rP * 10.88 - cyc(1.238)) + .012 * sin(plane.x * 8. + cyc(1.39))) * (1. + 1.5 * aud.y);
+      vec2 tangent = vec2(-plane.y, plane.x);
+      plane += tangent * shear;
+      vec2 stc = .5 + .5 * plane;
+      vec2 parallax = uRot * (vec2(.001, .012) + uPar * vec2(.86, -.86));
+      vec3 farGas = texture(uDisc, stc + parallax + .021 * tangent * sin(cyc(1.19))).rgb;
+      vec4 g = texture(uDisc, stc);
+      vec4 dust = texture(uDisc, stc - parallax - .024 * tangent * cos(rP * 11.36 - cyc(1.292)));
+      // el polvo enrojece: tapa más el azul que el rojo, y contra la luz crema del bulbo queda marrón.
+      // En el lado cercano del disco está por delante del bulbo y pesa más.
+      float nearSide = smoothstep(-.05, .05, q.y);
+      vec3 ext = exp(-dust.a * 2. * (1.05 + .75 * nearSide) * smoothstep(.012, .06, rP) * DUST);
+      vec3 scatter = (farGas * farGas * .7 + g.rgb * g.rgb * 3.45) * GAL_GAIN;
+      float thread = sin(flow + 4.2 * dust.a + 2.1 * g.b);
+      float knots = noise(plane * 180. + tangent * 3.2 * sin(cyc(1.25)));
+      float clusters = smoothstep(.64, .95, knots);
+      float glints = smoothstep(.71, .98, knots) * smoothstep(.04, .42, g.b);
+      float outer = smoothstep(.075, .25, rP);
+      scatter *= 1. + (.90 * ridge + .30 * gather + .55 * shock * discMask) * outer + .40 * aud.y + aud.x * mix(2.60, .05, smoothstep(.38, .70, rP)) + .154 * thread * outer;
+      float gray = dot(scatter, vec3(.30, .59, .11));
+      scatter = max(vec3(0.), scatter + (scatter - gray) * ((.70 * aud.y + .45 * drop) * outer));
+      scatter += ice * clusters * g.b * g.b * (1.06 + aud.z * 2.4);
+      scatter += ice * aud.z * glints * (1.95 + 1.2 * sin(knots * 33. + cyc(9.)));
+      // chispas que viajan en el frente de cada cresta
+      scatter += mix(ice, amber, step(.5, fract(knots * 7.))) * smoothstep(.60, .92, knots) * (.3 * crest + gather + shock * discMask) * 1.5 * outer;
+      gal = scatter * ext * (1. + pulse * .076);
+      // color de foto real: croma alto contra el negro, sin sumar luz
+      float gy = dot(gal, vec3(.2126, .7152, .0722));
+      gal = max(vec3(0.), mix(vec3(gy), gal, 1.30));
+      // bulbo con volumen: un esferoide dorado que no se aplasta con el disco; el polvo del lado
+      // cercano le pasa por delante
+      float bd = length(q * vec2(1., 1. + .40 * (uGal.w - 1.))) / (uGal.z * .047);
+      float bulgeS = exp(-pow(bd, 1.05));
+      float bulgeT = exp(-bd * .80);                     // cola larga: el bulbo se apaga de a poco hacia los brazos
+      gal += (mix(vec3(1.00, .68, .46), vec3(1.00, .90, .66), smoothstep(.22, .88, bulgeS)) * (bulgeS * .90 + bulgeS * bulgeS * bulgeS * bulgeS * 1.10) + vec3(1.00, .70, .54) * bulgeT * .12) * mix(vec3(1.), ext, .20 + .70 * nearSide) * (1. + pulse * .15 + .55 * aud.x);
+    }
+    // núcleo vivo: una espiral interna de polvo que gira más rápido que el disco, el punto central que
+    // respira y un destello fino que salta con el ataque de los graves
+    const vec3 cream = vec3(1.00, .87, .60);
+    float attack = max(0., aud.x - uLag.x);
+    gal += cream * 1.10 * exp(-radius * 90.) * (1. + pulse * .21);
+    gal += cream * (aud.x * .84 + attack * 1.23) * exp(-radius * 28.);
+    gal += peach * (.6 * aud.x + 1.55 * attack) * exp(-abs(p.y) * 318. - abs(p.x) * 7.);
+    gal += ice * attack * 1.37 * exp(-abs(p.x) * 495. - abs(p.y) * 15.);
+    gal += mix(cream, vec3(.86, .92, 1.), tension) * (1.6 + 1.6 * tension) * exp(-radius * 156.);
+
+    // --- polvo en órbita, tres capas ---
+    vec2 dd = (q * vec2(1., uGal.w)) / uGal.z;
+    float px = 1. / uGrid.y;
+    float du = (odust(dd, 19., .060, 7., px) * .40 + odust(dd, 12., .045, 1., px) * .55 + odust(dd, 7.5, .080, 13., px) * .60)
+             * (.35 + .65 * exp(-length(dd) * 1.1));
+    float scat = exp(-radius * 5.5);
+    float flick = .4 + .6 * step(.5, hash21(floor(cellW) + floor(uT * 8.)));
+    vec3 dcol = mix(mix(violet, ice, mist), amber, scat * .8) * du * (.45 + 1.1 * mist + 2.0 * scat) * (1. + 2.4 * aud.z * flick + 1.6 * crest + 1.5 * ringGlow);
+
+    // --- cúmulos y galaxias lejanas ---
+    vec3 deep = globular(pW, gC + vec2(-.36, .20), .030, aud.z, 2.3) * .8
+              + globular(pW, gC + vec2(.39, -.17), .022, aud.z, 8.9) * .7;
+    deep += farGalaxy(pW, vec2(.150 * aspect, mix(.14, .40, uScn)), .034, .9, 2.9, vec3(1., .92, .85)) * .55;
+    deep += farGalaxy(pW, vec2(.852 * aspect, mix(.17, .262, uScn)), .026, -.5, 1.6, vec3(.85, .92, 1.)) * .50;
+    deep += farGalaxy(pW, vec2(.585 * aspect, .925), .020, .3, 3.3, vec3(1., .85, .95)) * .50;
+
+    float gl = dot(gal, vec3(.3, .5, .2));
+    galLum = gl;
+    st *= (1. - clamp(gl * 1.6, 0., .92)) * (1. + 1.6 * ringGlow + 1.2 * shock);
+    if (starCode > 0. && luma(st) > .10 && luma(st) > gl * 1.2) code = starCode;
+    return sky + gal + st + dcol + deep;
+  }
+
+  // Lente del agujero (ronda 6). Sigue la ecuación de una lente puntual: lo que se ve a un radio viene de
+  // más adentro, y pegado al borde llega del otro lado del agujero. Por eso la galaxia y las estrellas de
+  // alrededor se estiran en arcos. Encima queda el arrastre del marco de Carbon; los graves hinchan la lente.
+  const float LENS_E2 = 2.6;                             // radio de Einstein al cuadrado, en radios de la sombra
+  const float BH_TWIST = .60, C_SPIRAL = 3.0;
+  // giro de la grilla de glifos alrededor del agujero (la pasada de glifos usa la misma función)
+  float bhTwist(float n) { return BH_TWIST / (n * n + .55) * (1. - smoothstep(4.5, 7.5, n)); }
+  // trazo del atlas que mejor sigue una dirección de pantalla
+  float strokeCode(vec2 dir) {
+    float a = abs(atan(dir.y, dir.x));
+    if (a < .39 || a > 2.75) return G_DASH;
+    if (abs(a - 1.5708) < .39) return G_PIPE;
+    return dir.x * dir.y > 0. ? G_SLASH : G_BACK;
+  }
+  vec2 lensWarp(vec2 pA, float aspect, out vec2 bhLocal, out float bhNormR) {
+    bhLocal = vec2(0.);
+    bhNormR = 999.;
+    float bhAlpha = uBh.w, bhR = uBhExtra.y;
+    if (bhAlpha > 0.002 && bhR > 0.0005) {
+      vec2 d = pA - vec2(uBh.x * aspect, uBh.y);
+      bhLocal = (rot2(0.21) * d) / bhR;
+      bhNormR = length(bhLocal);
+      if (bhNormR >= 0.90 && bhNormR < 9.) {
+        float n2 = bhNormR * bhNormR;
+        float reach = 1. - smoothstep(2.8, 6.4, bhNormR);   // lejos no agranda la galaxia: sumaría brillo a media pantalla
+        vec2 radialPull = d * (LENS_E2 / max(n2, .8)) * reach * (1. + .22 * uAudio.x);
+        vec2 frameDrag = vec2(-d.y, d.x) * (0.32 / (n2 + 0.14) * exp(-(bhNormR - 1.0) * 0.85)) * (1. + .5 * uAudio.y);
+        return pA - (radialPull - frameDrag) * bhAlpha;
+      }
+    }
+    return pA;
+  }
+
+  // Material del disco de acreción de Gargantua. La textura (anillos, cizalla y vetas) es la de Carbon;
+  // la temperatura es nueva: el borde interno es el más caliente (crema dorado, casi blanco) y hacia
+  // afuera se enfría a durazno, ámbar y violeta oscuro, cada vez más transparente.
+  const vec3 K_HOT = vec3(1.00, .95, .80), K_GOLD = vec3(1.00, .83, .54), K_PEACH = vec3(1.00, .76, .62),
+             K_AMBER = vec3(1.00, .66, .36), K_VIO = vec3(.62, .40, .98), K_DEEP = vec3(.36, .24, .66);
+  vec3 evalGargantuaDisk(float rEq, float dX, float spinPhase, float midBoost, float bassBoost, out float diskAlpha) {
+    if (rEq < 1.06 || rEq > 4.05) { diskAlpha = 0.0; return vec3(0.0); }
+    float t = (rEq - 1.06) / 2.99;
+    float radialIn = smoothstep(1.06, 1.22, rEq);
+    float heat = exp(-t * 2.1) * (1. - smoothstep(.82, 1., t));
+    float keplerOmega = 2.8 / pow(max(rEq, 0.85), 1.15);
+    float streakAngle = spinPhase * keplerOmega;
+    float rings = 0.52 + 0.48 * sin(rEq * 18.5 - spinPhase * 2.1);
+    float shearNoise = fbm4(vec2(rEq * 5.6, sin(streakAngle) * 1.9 + cos(streakAngle) * 1.9 + rEq * 3.3));
+    float fineStreaks = vnoise(vec2(rEq * 24.0, streakAngle * 2.6 + shearNoise * 4.2));
+    float plasma = radialIn * (0.40 + 0.40 * rings + 0.62 * fineStreaks);
+    float sinAz = clamp(-dX / max(rEq * 0.75, 0.70), -1.0, 1.0);
+    float beta = 0.50 / sqrt(max(rEq * 0.85, 1.0));
+    float doppler = clamp(pow(1.0 / max(0.32, 1.0 - beta * sinAz), 2.75), 0.68, 1.85);
+    vec3 dCol = mix(K_HOT, K_GOLD, smoothstep(.00, .10, t));
+    dCol = mix(dCol, K_PEACH, smoothstep(.08, .28, t));
+    dCol = mix(dCol, K_AMBER, smoothstep(.26, .50, t));
+    dCol = mix(dCol, K_VIO, smoothstep(.42, .70, t));
+    dCol = mix(dCol, K_DEEP, smoothstep(.74, 1., t));
+    // el lado que se acerca es más blanco; el que se aleja, más ámbar
+    dCol = mix(dCol, dCol * vec3(1., .80, .62), .55 * smoothstep(1., .60, doppler));
+    dCol = mix(dCol, K_HOT, .40 * smoothstep(1.15, 1.85, doppler) * (1. - smoothstep(0., .5, t)));
+    float musicLift = 1.0 + midBoost * 0.42 + bassBoost * 0.20;
+    diskAlpha = clamp(plasma * (heat * 3.4 + .22 * (1. - t)), 0.0, 0.98);
+    return dCol * plasma * (heat * 1.50 + .26 * (1. - t)) * doppler * musicLift;
+  }
+
+  // Gargantua sobre el color ya calculado. Lente, material y chispas vienen de Carbon; la forma sigue a
+  // un disco fino visto de canto: sale a los dos lados rozando el borde de la sombra, y su imagen doblada
+  // por la gravedad la abraza con dos arcos finos e iguales, uno arriba y otro abajo, que nacen del disco
+  // a los costados. Adentro de la sombra no se dibuja nada: negro total desde que aparece hasta que se
+  // evapora. Nada tiene borde duro: el disco ondula con la turbulencia y se deshace en glifos.
+  // direct = 1 en la imagen directa (la sombra y el anillo de fotones los resuelve la pasada de glifos,
+  // por píxel) y 0 en el reflejo del agua.
+  void gargantua(vec2 bhLocal, float bhNormR, vec3 aud, float direct, inout vec3 col, inout float code) {
+    float bhAlpha = uBh.w;
+    if (bhAlpha <= 0.002 || uBhExtra.y <= 0.0005 || bhNormR >= 6.8) return;
+    // las celdas que el borde corta se calculan como si estuvieran apenas afuera: el círculo lo recorta
+    // después la pasada de glifos, píxel a píxel, y el arco queda pegado a la sombra sin escalones
+    float cellR = .55 * length(uCell) / (uRes.y * uBhExtra.y);
+    if (bhNormR < 1. - cellR * direct) { col = vec3(0.); code = 0.; return; }
+    float rIn = bhNormR;
+    bhNormR = max(bhNormR, 1.035);
+    bhLocal *= bhNormR / max(rIn, 1e-3);
+    // la pasada de glifos gira la grilla alrededor del agujero: el disco se dibuja girado al revés y queda derecho
+    if (direct > .5) bhLocal = rot2(-bhTwist(bhNormR) * bhAlpha) * bhLocal;
+    float spinP = uBhExtra.x;
+    float x = bhLocal.x, y = bhLocal.y;
+    const float FLAT = .15, DISK_GAIN = .96, ARC_GAIN = 1.85;
+
+    // turbulencia: el plano del disco ondula y su grosor cambia a lo largo
+    float turb = fbm4(vec2(x * 1.9 - spinP * .22, y * 6. + 3.)) - .5;
+    float wisp = fbm4(vec2(x * 3.1 + spinP * .15, 9.3)) - .5;           // jirones a lo largo: el grosor nunca es parejo
+    float yT = y + (.09 * turb + .05 * wisp) * smoothstep(1.0, 1.8, abs(x));
+
+    // lado cercano, imagen directa: una lente fina que se apaga sola hacia las puntas
+    float wingAlpha = 0.0;
+    float flat_ = FLAT * (1. + .45 * turb + .55 * wisp);
+    // el disco se extiende 1,5 veces más lejos que su material: la sombra es chica y el disco tiene que pesar
+    float rWing = sqrt(x * x + (yT / flat_) * (yT / flat_));
+    vec3 wingCol = evalGargantuaDisk(1.06 + (rWing - 1.06) * .66, x, spinP, aud.y, aud.x, wingAlpha);
+
+    // imagen doblada: a los costados coincide con el disco y, arriba y abajo por igual, se afina hasta
+    // quedar como un arco pegado a la sombra
+    vec3 arcCol = vec3(0.0);
+    float arcAlpha = 0.0;
+    float sn = y / max(bhNormR, 1e-3);
+    // grosor del arco, en radios de la sombra: por la lente el de arriba se ve algo más alto que el de abajo
+    float arcW = .31 * (1. + .26 * sn);
+    float flare = pow(1. - abs(sn), 6.);                  // 1 a los costados, donde el arco se une al disco; 0 arriba y abajo
+    float thick = arcW * 1.3 + .34 * flare;               // el borde de afuera del arco se deshace en glifos sueltos
+    float uArc = (bhNormR - 1.02) / thick;
+    if (uArc > 0. && uArc < 1.) {
+      // el arco recorre solo el tramo caliente del disco: de crema a oro, durazno y ámbar
+      arcCol = evalGargantuaDisk(1.06 + uArc * .92, x, spinP - 0.65, aud.y, aud.x, arcAlpha);
+      float gainA = ARC_GAIN * (1. - smoothstep(.62, 1., uArc));
+      arcCol *= gainA;
+      arcAlpha = min(arcAlpha * gainA, .98);
+    }
+    // las puntas no terminan en pico: se apagan antes, a distinta distancia según el jirón
+    float tipFade = 1. - smoothstep(3.60, 5.70, bhNormR + 2.3 * wisp);
+    vec3 diskCol = max(wingCol, arcCol) * tipFade;
+    float diskAlpha = max(wingAlpha, arcAlpha) * tipFade;
+    // el borde no termina en una línea: donde el disco es casi transparente quedan celdas sueltas
+    float dth = hash21(floor(gl_FragCoord.xy) + 7.7);
+    if (diskAlpha < .20) {
+      float keep = step(dth, diskAlpha / .20);
+      diskCol *= keep * 1.5;
+      diskAlpha *= keep;
+    }
+
+    vec3 photonCol = vec3(0.0);
+    if (bhNormR >= 0.98 && bhNormR < 1.26) {
+      float ringProfile = exp(-pow((bhNormR - 1.025) * 42.0, 2.0));
+      float dopplerRim = 1.38 - 0.58 * clamp(x / max(bhNormR, 0.5), -1.0, 1.0);
+      photonCol = mix(K_GOLD, K_HOT, 0.55) * ringProfile * (1.85 + aud.x * 0.65) * dopplerRim * .62 * bhAlpha * (1. - .65 * direct);
+    }
+    // Absorción: estrellas y polvo caen en espiral. Cada mota sigue una espiral fija, gira más rápido y se
+    // estira cuanto más cerca está, y desaparece al cruzar el horizonte. Dos capas: una lenta y otra fina.
+    vec3 infallCol = vec3(0.0);
+    float infCode = 0.;
+    if (bhNormR < 6.6) {
+      float ang = atan(y, x), sw = sqrt(bhNormR);
+      vec2 er = vec2(x, y) / bhNormR;
+      vec2 fall = rot2(-0.21) * (vec2(-er.y, er.x) * (C_SPIRAL * sw * .5) - er);   // hacia dónde cae, en pantalla
+      for (int k = 0; k < 2; k++) {
+        float fk = float(k);
+        float mA = 9. + 5. * fk;
+        float A = (ang + C_SPIRAL * sw) * mA / 6.2831853 + 40.;
+        float S = bhNormR * bhNormR * (.20 + .09 * fk) + spinP * (.50 + .22 * fk) + 7.3 * fk;
+        vec2 id = vec2(mod(floor(A), mA), floor(S));
+        float h = hash21(id + 31.7 * fk);
+        if (h < .40 - .12 * aud.z) continue;
+        float h2 = fract(h * 13.7);
+        float across = (fract(A) - (.3 + .4 * h2)) * 6.2831853 * bhNormR / mA;   // en radios de la sombra
+        float wd = .042 + .040 / bhNormR;
+        float tail = .07 + .62 / (bhNormR * bhNormR);       // la cola se alarga al acercarse
+        float along = fract(S) - .16;                       // > 0: detrás de la cabeza
+        float prof = along >= 0. ? exp(-3. * along / tail) * step(along, 1.6 * tail) : exp(-along * along * 1100.);
+        float sp = exp(-across * across / (wd * wd)) * prof * smoothstep(6.5, 5.0, bhNormR);
+        vec3 sc = h2 < .40 ? vec3(.84, .66, 1.) : (h2 < .75 ? vec3(.62, .82, 1.) : K_GOLD);
+        sc = mix(sc, K_HOT, .75 * smoothstep(2.4, 1.1, bhNormR));
+        infallCol += sc * sp * (.95 + 1.6 / bhNormR) * (1.30 + aud.z * 1.6) * bhAlpha;
+        if (sp > .30) infCode = along < .03 ? (h2 > .5 ? G_STAR : G_PLUS) : strokeCode(fall);
+      }
+      // dos corrientes tenues de gas que bajan por la misma espiral y alimentan el disco
+      float lane = .5 + .5 * cos(2. * (ang + C_SPIRAL * sw) + 1.1);
+      float gas = pow(lane, 5.) * (.45 + .55 * vnoise(vec2(bhNormR * bhNormR * .9 + spinP * 1.1, ang * 2.))) * smoothstep(6.2, 3.6, bhNormR) * smoothstep(1.25, 1.9, bhNormR);
+      infallCol += mix(K_VIO, K_PEACH, smoothstep(3.4, 1.5, bhNormR)) * gas * .16 * bhAlpha;
+    }
+    diskCol *= DISK_GAIN * bhAlpha;
+    diskAlpha *= bhAlpha;
+    // emite luz: un resplandor cálido que enciende y tiñe lo que tiene alrededor
+    float glow = exp(-max(bhNormR - 1., 0.) * 1.00) * bhAlpha;
+    col *= 1. + .20 * glow * vec3(1.20, .96, .78);
+    col += K_PEACH * glow * .040 + K_GOLD * .07 * exp(-max(bhNormR - 1., 0.) * 5.) * bhAlpha;
+    float shadowDarken = smoothstep(1.16, 0.96, rIn) * bhAlpha;
+    float diskOcc = clamp(diskAlpha * 0.82 + shadowDarken, 0.0, 1.0);
+    col *= (1.0 - diskOcc);
+    if (bhNormR < 2.8) code = 0.;
+    col += diskCol + photonCol + infallCol;
+    if (infCode > 0. && luma(infallCol) > .10 && diskAlpha < .35) code = infCode;
+    // las celdas sueltas del borde son trazos acostados, en la dirección del disco
+    if (diskAlpha > 0. && diskAlpha < .16 && abs(sn) < .45 && dth < .5) code = dth < .2 ? G_TILDE : G_DASH;
+  }
+
+  float ridgeProfile(float x, float scale, float seed) {
+    float p = x * scale + seed;
+    float n1 = vnoise(vec2(p, seed * 0.37));
+    float r1 = 1.0 - abs(vnoise(vec2(p * 1.35 + n1 * 0.55, seed * 1.1)) * 2.0 - 1.0);
+    float r2 = 1.0 - abs(vnoise(vec2(p * 2.8 - n1 * 0.4, seed * 2.3)) * 2.0 - 1.0);
+    return r1 * 0.58 + r2 * 0.28 + n1 * 0.22;
+  }
+
+  void main() {
+    float aspect = uRes.x / max(uRes.y, 1.0);
+    vec2 cellId = floor(gl_FragCoord.xy);
+    vec2 suv = gl_FragCoord.xy * uCell / uRes;      // uv de pantalla del centro de la celda, y hacia arriba
+
+    if (uView > .5) {
+      vec2 pl = (suv - .5) * vec2(aspect, 1.) * 2.05;
+      vec4 t = texture(uDisc, .5 + .5 * pl);
+      vec3 l = t.rgb * t.rgb * 4. * GAL_GAIN * (uView > 1.5 ? vec3(1.) : exp(-t.a * 2. * 1.4 * DUST));
+      fragColor = vec4(dot(pl, pl) < 1. ? l : vec3(0.), 0.);
+      return;
+    }
+
+    vec3 aud = uAudio.xyz;
+
+    // 2. ondas de gravedad: el pozo del cursor, las ondas del clic y la de la evaporación corren el muestreo
+    vec2 warpUv = suv;
+    float ringGlow = 0.;
+    if (uMouse.z > 0.5 && uBh.w < 0.05) {
+      vec2 md = vec2((warpUv.x - uMouse.x) * aspect, warpUv.y - uMouse.y);
+      float mr2 = dot(md, md) + 0.004;
+      warpUv -= (md / vec2(aspect, 1.0)) * (0.00042 / mr2) * exp(-mr2 * 18.0);
+    }
+    for (int i = 0; i < 4; i++) {
+      vec4 w = uWaves[i];
+      if (w.w <= 0.001) continue;
+      vec2 wd = vec2((warpUv.x - w.x) * aspect, warpUv.y - w.y);
+      float wr = length(wd);
+      float env = exp(-pow((wr - w.z) * 26.0, 2.0));
+      warpUv += normalize(wd + 1e-5) / vec2(aspect, 1.0) * env * sin((wr - w.z) * 85.0) * 0.0110 * w.w;
+      ringGlow += env * w.w * .70;
+    }
+    if (uBhExtra.w > 0.001) {
+      vec2 ed = vec2((warpUv.x - uBh.x) * aspect, warpUv.y - uBh.y);
+      float er = length(ed);
+      float env = exp(-pow((er - uBhExtra.z) * 16.0, 2.0));
+      warpUv += normalize(ed + 1e-5) / vec2(aspect, 1.0) * env * sin((er - uBhExtra.z) * 58.0) * 0.014 * uBhExtra.w;
+      ringGlow += env * uBhExtra.w * .8;
+    }
+    vec2 pAspect = vec2(warpUv.x * aspect, warpUv.y);
+
+    // 3. lente del agujero negro
+    vec2 bhLocal;
+    float bhNormR;
+    vec2 pL = lensWarp(pAspect, aspect, bhLocal, bhNormR);
+    vec2 uvL = vec2(pL.x / aspect, pL.y);
+
+    // 4. cielo, o mar que lo refleja
+    float horizonY = mix(-0.34, 0.182, uScn) - uPar.y * 0.16;
+    float hDist = uvL.y - horizonY;
+    float warmCenter = 0.35 + 0.65 * exp(-pow((uvL.x - uGal.x) * 2.2, 2.0));
+    float mx = uvL.x - uPar.x * 0.55;
+    float coastFlank = smoothstep(0.14, 0.48, abs(mx - 0.49));
+    float hCoast = (horizonY - 0.015) + 0.046 * ridgeProfile(mx, 3.8, 5.2) * coastFlank;
+    vec3 col;
+    float code = 0., galLum = 0.;
+    if (hDist >= 0.) {
+      col = evalSky(pL, aspect, aud, ringGlow, code, galLum);
+      col *= mix(1.0, 0.74 - .10 * uMus.y, smoothstep(0.38 - .08 * uMus.y, 1.02, length(suv - vec2(0.49, 0.50))));
+      // estrellas fugaces: las curva el agujero y los agudos les alargan la cola
+      for (int i = 0; i < 4; i++) {
+        vec4 m = uMeteors[i];
+        if (dot(m.zw, m.zw) < 1e-8) continue;
+        vec2 a = vec2(m.x * aspect, m.y);
+        vec2 pa = pAspect - a;
+        vec2 ba = vec2(-m.z * aspect, -m.w);
+        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+        float d = length(pa - ba * h);
+        float glow = exp(-d * 300.0) * pow(1.0 - h, 1.55);
+        float head = exp(-length(pa) * 200.0) * 1.40;
+        col += mix(C_GOLD, C_LBLUE, h) * (glow * 1.25 + head * 0.95) * (1. + 2.6 * smoothstep(.10, .60, galLum));   // sobre la galaxia tiene que ganarle a su luz
+        if (glow > .16 && head < .5) code = ba.x * ba.y > 0. ? G_SLASH : G_BACK;
+      }
+      // aire del horizonte
+      float airLine = exp(-abs(hDist) * 46.0);
+      float airHaze = exp(-hDist * 15.0);
+      vec3 hCol = mix(C_BLUE * 0.48, C_PEACH * 0.58, warmCenter * exp(-abs(hDist) * 65.0));
+      col += (hCol * airLine * 0.55 + mix(C_BG1, C_BLUE, 0.48) * airHaze * 0.13) * (1. + .10 * aud.x);
+    } else {
+      // mar (Carbon): cada punto del agua mira el cielo de arriba con una onda que corre hacia la orilla.
+      // Los graves empujan el oleaje y agrandan el temblor del reflejo.
+      float seaDepth = -hDist;
+      float persp = 0.045 / max(seaDepth + 0.004, 0.004);
+      float ripple = noise(vec2((uvL.x - 0.5) * persp * 6.5 + uDrift.z, persp * 9.0 - uDrift.w));
+      vec2 reflUv = vec2(uvL.x + (ripple - 0.5) * 0.022 * (1. + 1.3 * aud.x), horizonY + seaDepth * 2.15);
+      vec2 reflW = vec2(reflUv.x * aspect, reflUv.y);
+      vec2 rLocal;
+      float rNorm, rCode = 0., rLum;
+      vec2 reflL = lensWarp(reflW, aspect, rLocal, rNorm);
+      vec3 reflSky = evalSky(reflL, aspect, vec3(aud.xy * .4, 0.), ringGlow, rCode, rLum);
+      gargantua(rLocal, rNorm, aud * .7, 0., reflSky, rCode);
+      float fresnel = smoothstep(0.0, max(horizonY, .01), uvL.y);
+      float waveGlint = smoothstep(0.44, 0.82, ripple);
+      col = C_BG0 * 0.65 + reflSky * (0.46 + 0.34 * waveGlint) * (0.48 + 0.52 * fresnel);
+      col += mix(C_BLUE, C_GOLD, warmCenter * 0.55) * waveGlint * exp(-seaDepth * 20.0) * 0.30;
+      col /= 1. + .09 * uAudio.x;                         // el agua se mueve con los graves, casi no se enciende
+      if (waveGlint > 0.55 && seaDepth < 0.11) code = seaDepth > .035 && ripple > .80 ? G_TILDE : G_DASH;
+    }
+    // costa: sierras bajas a los costados con luces en la orilla
+    if (uvL.y > horizonY - 0.028 && uvL.y < hCoast && coastFlank > 0.05) {
+      float rim = exp(-(hCoast - uvL.y) * 260.0);
+      vec3 cMount = C_BG0 * 0.30 + mix(C_VIO2, C_BLUE, 0.55) * rim * 0.38;
+      float shoreBand = exp(-abs(uvL.y - (horizonY - 0.012)) * 220.0);
+      float hCell = hash21(floor(vec2(mx * uGrid.x, uvL.y * uGrid.y)));
+      float hSpark = step(0.83, hCell) * shoreBand;
+      cMount += mix(C_GOLD, C_LBLUE, step(0.65, fract(hCell * 9.1))) * hSpark * 0.65;
+      col = cMount;
+      code = rim > .45 && hDist > .004 ? G_CARET : 0.;
+    }
+
+    // 5. estela de polvo estelar del cursor (. · * +)
+    float bgLum = luma(col);
+    for (int i = 0; i < 48; i++) {
+      if (i >= uTrailCount) break;
+      vec4 tp = uTrail[i];
+      float tAlpha = floor(tp.w) / 1000.0;
+      if (tAlpha <= 0.005) continue;
+      float seedF = fract(tp.w);
+      vec2 tpos = (floor(tp.xy * uGrid) + .5) / uGrid;   // cada mota cae en una celda: un glifo nítido, no una mancha
+      vec2 td = pAspect - vec2(tpos.x * aspect, tpos.y);
+      // cerca del agujero la mota se estira a lo largo de su caída en espiral
+      float tStretch = 1.;
+      vec2 tDir = vec2(1., 0.);
+      if (uBh.w > .05 && uBhExtra.y > .002) {
+        vec2 bd = vec2((tpos.x - uBh.x) * aspect, tpos.y - uBh.y);
+        float bn = length(bd) / uBhExtra.y;
+        if (bn < 6. && bn > .5) {
+          vec2 ber = bd / (bn * uBhExtra.y);
+          tDir = normalize(vec2(-ber.y, ber.x) * 1.6 - ber);
+          tStretch = 1. + 5.5 / (bn * bn + .35) * uBh.w;
+          td = tDir * (dot(td, tDir) / tStretch) + vec2(-tDir.y, tDir.x) * dot(td, vec2(-tDir.y, tDir.x));
+        }
+      }
+      float tr2 = dot(td, td);
+      if (tr2 > 0.00055) continue;
+      float pCore = exp(-tr2 * 150000.0);
+      if (pCore < 0.05) continue;
+      float sparkle = 0.80 + 0.25 * sin(cyc(10.0) + seedF * 60.0) + aud.z * 1.05;
+      vec3 tCol = mix(C_BLUE, C_LBLUE, seedF);
+      if (seedF > 0.72) tCol = C_GOLD; else if (seedF < 0.28) tCol = mix(C_VIO1, C_LBLUE, 0.45);
+      vec3 addTrail = tCol * pCore * tAlpha * 2.5 * sparkle;
+      col += addTrail;
+      if (bgLum < 0.26 && luma(addTrail) > bgLum * 0.85 && pCore * tAlpha > 0.28)
+        code = tStretch > 1.7 ? strokeCode(tDir) : (tp.z > 2.2 ? G_PLUS : (tp.z > 1.1 ? G_STAR : G_DOT));
+    }
+
+    // el frente de una onda gravitacional enciende apenas lo que cruza
+    col *= 1. + .55 * ringGlow;
+
+    // 6. Gargantua
+    gargantua(bhLocal, bhNormR, aud, 1., col, code);
+
+    // 7. de noche, más oscuro y un poco más frío
+    col *= mix(vec3(1.0), vec3(0.82, 0.85, 0.95) * 0.80, uNight);
+
+    // 9. golpe de graves (Fable): sube el brillo de toda la escena
+    col *= 1. + uAudio.w;
+
+    // 10. trazos orientados donde hay un borde (el glifo sigue el contorno)
+    float lum = luma(col);
+    if (code < .5 && lum > 0.07 && lum < 0.80) {
+      vec2 grad = vec2(dFdx(lum) * uCell.y / uCell.x, dFdy(lum));
+      if (length(grad) > 0.085 + .25 * lum && hash21(cellId + 3.1) < .55) {
+        float ang = atan(grad.x, -grad.y);
+        float aAbs = abs(ang);
+        if (aAbs < 0.32 || aAbs > 2.82) code = G_DASH;
+        else if (abs(aAbs - 1.5708) < 0.28) code = G_PIPE;
+        else code = grad.x * grad.y > 0. ? G_BACK : G_SLASH;
+      }
+    }
+    fragColor = vec4(max(col, vec3(0.0)), code / 64.);
+  }`;
+
+  // Pasada 2: resplandor separable (Carbon).
+  const FS_BLOOM = `#version 300 es
+  precision highp float;
+  out vec4 fragColor;
+  uniform sampler2D uTex;
+  uniform vec2 uInv;
+  uniform vec2 uDir;
+  uniform float uThreshold;
+  vec3 pre(vec2 uv) {
+    vec3 c = texture(uTex, uv).rgb;
+    if (uThreshold <= 0.0) return c;
+    float lum = max(c.r, max(c.g, c.b));
+    return c * smoothstep(uThreshold * 0.55, uThreshold * 1.40, lum);
+  }
+  void main() {
+    const float W[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    vec2 uv = gl_FragCoord.xy * uInv;
+    vec3 acc = pre(uv) * W[0];
+    for (int i = 1; i < 5; i++) {
+      vec2 off = uDir * (float(i) * 1.5);
+      acc += pre(uv + off) * W[i];
+      acc += pre(uv - off) * W[i];
+    }
+    fragColor = vec4(acc, 1.0);
+  }`;
+
+  // Pasada 3: la pantalla completa en glifos. La grilla se deforma con la gravedad y con la música.
+  const FS_ASCII = `#version 300 es
+  precision highp float;
+  precision highp sampler2D;
+  out vec4 fragColor;
+  uniform sampler2D uScene;
+  uniform sampler2D uBloom;
+  uniform sampler2D uAtlas;
+  uniform vec2 uRes;
+  uniform vec2 uCell;
+  uniform vec2 uGrid;
+  uniform vec4 uBh;
+  uniform vec4 uBhExtra;
+  uniform vec4 uWaves[4];
+  uniform vec4 uGal;
+  uniform float uTilt;
+  uniform vec4 uBeat;
+  uniform vec4 uShock;
+  uniform vec4 uFx;          // graves, agudos, tensión, golpe
+  uniform float uT;
+  uniform float uExposure;
+  uniform float uNight;
+  uniform float uLod;
+  uniform float uInk;        // 1 / ancho de celda en px
+
+  const vec3 COL_BG0 = vec3(0.082, 0.059, 0.157);
+  const float NG = 64., RAMP = 24., MARK0 = 48.;
+
+  float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+  mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+  const float BH_TWIST = .60;                           // igual que en la escena
+  float bhTwist(float n) { return BH_TWIST / (n * n + .55) * (1. - smoothstep(4.5, 7.5, n)); }
+  mat2 turn(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
+  float h21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * .1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  vec2 glyph(int idx, vec2 l) {
+    if (abs(l.x) > 0.5 || abs(l.y) > 0.5) return vec2(0.0);
+    vec2 t = clamp(vec2(l.x + 0.5, 0.5 - l.y), 0.04, 0.96);
+    vec2 rg = textureLod(uAtlas, vec2((float(idx) + t.x) / NG, t.y), uLod).rg;
+    return vec2(smoothstep(0.10, 0.62, rg.r), smoothstep(0.03, 0.58, rg.g));
+  }
+
+  void main() {
+    float aspect = uRes.x / max(uRes.y, 1.0);
+    vec2 fragPx = gl_FragCoord.xy;
+    float swell = 0.;
+
+    // Música en los glifos: las crestas de cada golpe y la onda del drop corren la grilla hacia afuera
+    // siguiendo la elipse del disco, y las letras se hinchan al pasar.
+    {
+      vec2 uv = fragPx / uRes;
+      vec2 p = vec2((uv.x - uGal.x) * aspect, uGal.y - uv.y);
+      vec2 q = turn(uTilt) * p;
+      float rP = length(q * vec2(1., uGal.w)) / uGal.z;
+      float discMask = 1. - smoothstep(.75, 1.15, rP);
+      vec2 rb = (rP - uBeat.xz) / .13;
+      vec2 ce = exp(-rb * rb) * uBeat.yw;
+      float crest = (ce.x + ce.y) * discMask;
+      float ridge = dot(ce, rb) * discMask;
+      float tr = (rP - 1.1 * (1. - uShock.z)) / .07;
+      float gather = exp(-tr * tr) * uShock.w * discMask;
+      float sh = (rP - uShock.x) / .20;
+      float shock = exp(-sh * sh) * uShock.y;
+      vec2 dir = normalize(vec2(p.x, -p.y) + 1e-5);
+      fragPx -= dir * uCell.y * (.85 * crest - .40 * gather + 1.7 * shock);
+      swell = .04 * crest + .24 * ridge + .10 * gather + .30 * shock + .095 * uFx.x * (1. - smoothstep(.36, .70, rP));   // con el golpe los glifos del disco interior engordan
+    }
+    // Onda gravitacional de la evaporación (Carbon): los glifos se mecen al paso del frente.
+    if (uBhExtra.w > 0.001) {
+      vec2 pixUv = fragPx / uRes;
+      vec2 ed = vec2((pixUv.x - uBh.x) * aspect, pixUv.y - uBh.y);
+      float er = length(ed);
+      float rip = exp(-pow((er - uBhExtra.z) * 16.0, 2.0)) * sin((er - uBhExtra.z) * 58.0);
+      fragPx += normalize(ed + 1e-5) * rip * uCell.y * 1.35 * uBhExtra.w;
+    }
+
+    // Ondas de un clic y de los golpes sobre el agujero: el frente también corre los glifos.
+    for (int i = 0; i < 4; i++) {
+      vec4 w = uWaves[i];
+      if (w.w <= 0.001) continue;
+      vec2 pu = fragPx / uRes;
+      vec2 wd = vec2((pu.x - w.x) * aspect, pu.y - w.y);
+      float wr = length(wd);
+      float rip = exp(-pow((wr - w.z) * 26.0, 2.0)) * sin((wr - w.z) * 85.0);
+      fragPx += normalize(wd + 1e-5) * rip * uCell.y * 1.15 * w.w;
+    }
+
+    // Lente (ronda 6): la grilla de glifos gira alrededor del agujero, más cuanto más cerca del borde;
+    // las filas de letras se curvan en arco y lo que muestran gira con ellas.
+    if (uBh.w > 0.002 && uBhExtra.y > 0.0005) {
+      vec2 bc = uBh.xy * uRes;
+      vec2 dp = fragPx - bc;
+      fragPx = bc + rot2(bhTwist(length(dp) / (uBhExtra.y * uRes.y)) * uBh.w) * dp;
+    }
+
+    vec2 cellId = floor(fragPx / uCell);
+    vec2 cellCenterUv = (cellId + 0.5) * uCell / uRes;
+    vec2 localUv = fract(fragPx / uCell) - 0.5;
+    localUv /= 1. + swell;
+
+    // Sombra analítica de Gargantua (negro total) y estiramiento de marea de los glifos (Carbon).
+    float bhAlpha = uBh.w;
+    float bhR = uBhExtra.y;
+    // La sombra se resuelve por píxel, no por celda, y desde el primer cuadro: el círculo es liso a 4K y
+    // adentro no queda ningún glifo, ni mientras crece ni mientras se evapora.
+    float rPix = 99.;
+    vec2 bhPix = vec2(0.);
+    if (bhAlpha > 0.002 && bhR > 0.0005) {
+      bhPix = vec2((gl_FragCoord.x / uRes.x - uBh.x) * aspect, gl_FragCoord.y / uRes.y - uBh.y) / bhR;
+      rPix = length(bhPix);
+    }
+    if (bhAlpha > 0.01 && bhR > 0.001) {
+      vec2 dCell = vec2((cellCenterUv.x - uBh.x) * aspect, cellCenterUv.y - uBh.y);
+      vec2 bhCell = (rot2(0.21) * dCell) / bhR;
+      float rCell = length(bhCell);
+      if (rCell < 6.5) {
+        bool coveredByFrontDisk = abs(bhCell.y) < 0.26 && abs(bhCell.x) < 4.1;   // junto al plano del disco
+        if (rCell >= 0.95) {
+          float strain = clamp(1.9 / (rCell * rCell + 0.55), 0.0, 1.15) * (1. - smoothstep(5., 6.5, rCell)) * bhAlpha * (1. + .35 * uFx.x);
+          float tangAngle = coveredByFrontDisk ? -0.21 : (atan(dCell.y, dCell.x) + 1.5707963);
+          vec2 rl = rot2(-tangAngle) * localUv;
+          rl.x /= (1.0 + strain * 0.95);
+          rl.y *= (1.0 + strain * 0.80);                  // más largo y más fino: se estira sin sumar tinta
+          localUv = rot2(tangAngle) * rl;
+        }
+      }
+    }
+
+    ivec2 ci = ivec2(clamp(cellId, vec2(0.), uGrid - 1.));
+    vec4 s = texelFetch(uScene, ci, 0);
+    vec3 sceneCol = s.rgb * uExposure;
+    int code = int(s.a * 64. + .5);
+    vec3 bloomCol = texture(uBloom, (vec2(ci) + .5) / uGrid).rgb * uExposure;
+    float rawBr = luma(sceneCol + bloomCol * 0.20);
+    float mappedBr = 1.0 - exp(-rawBr * 1.15);
+
+    int glyphIdx = 0;
+    float boost = 1.;
+    if (mappedBr > 0.026) {
+      if (code > 0) {
+        glyphIdx = int(MARK0) + code - 1;
+        boost = code <= 4 ? 1.30 : 1.12;
+      } else {
+        // dentro de un mismo nivel el glifo cambia cada tanto; los agudos y la tensión lo aceleran
+        float hc = h21(cellId);
+        float tick = mod(floor(uT * floor((.18 + .55 * hc) * 36. + .5) / 36. + hc * 17.), 100.);
+        float jit = (h21(cellId + tick * 7.13) - .5) * .060;
+        jit += (h21(cellId + mod(floor(uT * 12.), 240.) * 3.7) - .5) * .13 * min(1., uFx.y + .8 * uFx.z);
+        float normB = clamp((mappedBr - 0.026) / 0.90, 0.0, 1.0);
+        glyphIdx = int(clamp(floor((normB + jit) * (RAMP - 1.)) + 1.0, 1.0, RAMP - 1.)) + (h21(cellId + 51.7) < .5 ? int(RAMP) : 0);
+      }
+    }
+    vec2 g = glyphIdx > 0 ? glyph(glyphIdx, localUv) : vec2(0.0);
+
+
+    // tinta que conserva el tono: los brillos van a dorado o azul, no a blanco
+    vec3 hdrInk = (sceneCol * 1.75 + bloomCol * 0.45) * boost;
+    float peak = max(hdrInk.r, max(hdrInk.g, hdrInk.b));
+    vec3 chroma = hdrInk / max(peak, 1e-4);
+    float cLum = luma(chroma);
+    chroma = clamp(mix(vec3(cLum), chroma, 1.30 - .28 * smoothstep(.8, 2.6, peak)), 0.0, 1.0);
+    chroma = pow(chroma, vec3(1.25));                  // tonos separados: azul, magenta y dorado, no lavanda
+    float satMeasure = max(chroma.r, max(chroma.g, chroma.b)) - min(chroma.r, min(chroma.g, chroma.b));
+    float maxCeiling = mix(0.96, 0.90, smoothstep(0.06, 0.24, satMeasure));
+    float mappedPeak = maxCeiling * (1.0 - exp(-peak * 1.05));
+    vec3 inkMapped = chroma * mappedPeak;
+    // debajo de los glifos queda un lavado del mismo tono; en el bulbo sube y da el gradiente del núcleo
+    float scenePeak = max(sceneCol.r, max(sceneCol.g, sceneCol.b));
+    vec3 bgSubstrate = (COL_BG0 * 0.46 + chroma * min(scenePeak, 1.5) * 0.34) * (1. - .22 * uNight);
+
+    float haloStrength = clamp(mappedPeak * 0.92, 0.22, 0.90) * mix(.45, .95, smoothstep(.45, .92, mappedPeak));
+    vec3 finalCol = bgSubstrate;
+    finalCol = mix(finalCol, inkMapped * 0.86, g.y * haloStrength);
+    finalCol = mix(finalCol, inkMapped, g.x);
+    if (rPix < 1.5) {
+      float pxR = 1. / (bhR * uRes.y);                          // un píxel, en radios de la sombra
+      float inside = smoothstep(1. + pxR, 1. - pxR, rPix);
+      // anillo de fotones: fino, pegado a la sombra, más vivo del lado que se acerca y nunca parejo
+      vec2 bl = rot2(0.21) * bhPix;
+      float ang = atan(bl.y, bl.x);
+      float w = max(.034, 2.2 * pxR);
+      float ringP = exp(-pow((rPix - 1. - .7 * w) / w, 2.));
+      float soft = exp(-max(rPix - 1., 0.) / (3.2 * w)) * step(1., rPix);
+      float dop = clamp(.85 - .58 * bl.x / max(rPix, .5), .22, 1.45);
+      float live = .80 + .20 * sin(ang * 3. + uT * .55) * sin(ang * 5. - uT * .37);
+      float lit = dop * live * (1. + .30 * uFx.x) * smoothstep(.20, .85, bhAlpha);
+      finalCol += vec3(1.00, .92, .72) * ringP * lit * .95 + vec3(1.00, .72, .44) * soft * lit * .30;
+      finalCol *= 1. - inside;                                  // adentro del círculo, negro total
+    }
+    fragColor = vec4(clamp(finalCol, 0.0, 1.0), 1.0);
+  }`;
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const info = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error(info);
+    }
+    return sh;
+  }
+  function program(fsSrc) {
+    const prog = gl.createProgram();
+    const vs = compile(gl.VERTEX_SHADER, VS), fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    const loc = {};
+    const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const name = gl.getActiveUniform(prog, i).name.replace(/\[0\]$/, '');
+      loc[name] = gl.getUniformLocation(prog, name);
+    }
+    return { prog, loc };
+  }
+
+  let pBake, pScene, pBloom, pAscii;
+  try {
+    pBake = program(FS_BAKE);
+    pScene = program(FS_SCENE);
+    pBloom = program(FS_BLOOM);
+    pAscii = program(FS_ASCII);
+  } catch (err) { fail(err.message || err); console.error(err); return; }
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+
+  // ------------------------------------------------------------------ texturas fijas
+  // Unidades: 0 ruido, 1 disco, 2 disco con mipmaps (mismo objeto), 3 escena, 4 resplandor, 5 atlas.
+  function makeTex(unit, w, h, internal, format, type, data, filter, wrap) {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter === gl.NEAREST ? gl.NEAREST : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    return tex;
+  }
+  // El mismo ruido que Astra (mismo generador y semilla): la galaxia horneada sale idéntica.
+  let lcg = 0xade173;
+  function rnd() { lcg = (Math.imul(1664525, lcg) + 1013904223) >>> 0; return lcg / 4294967296; }
+  const noiseBytes = new Uint8Array(256 * 256 * 4);
+  for (let i = 0; i < noiseBytes.length; i++) noiseBytes[i] = rnd() * 256;
+  makeTex(0, 256, 256, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, noiseBytes, gl.LINEAR, gl.REPEAT);
+
+  const DISC = 1024;
+  const discTex = makeTex(1, DISC, DISC, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.LINEAR, gl.CLAMP_TO_EDGE);
+  const fboBake = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboBake);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, discTex, 0);
+  gl.viewport(0, 0, DISC, DISC);
+  gl.useProgram(pBake.prog);
+  gl.uniform1i(pBake.loc.uNoise, 0);
+  gl.uniform2f(pBake.loc.uSize, DISC, DISC);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(fboBake);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, discTex);
+  const mipSampler = gl.createSampler();
+  gl.samplerParameteri(mipSampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.samplerParameteri(mipSampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.samplerParameteri(mipSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.samplerParameteri(mipSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindSampler(2, mipSampler);
+
+  // Atlas de glifos: 64 casillas de 48x64. 0..23 y 24..47 = dos rampas de densidad medida con letras
+  // distintas (cada celda usa una u otra, así las zonas parejas no repiten la misma letra);
+  // 48..63 = trazos y marcas: / \ - | + * · . ~ ^ = : o x < >. R = trazo, G = halo con forma de letra.
+  const TILE_W = 48, TILE_H = 64, NG = 64, RAMP = 24;
+  const MARKS = ['/', '\\', '-', '|', '+', '*', '\u00b7', '.', '~', '^', '=', ':', 'o', 'x', '<', '>'];
+  (function buildAtlas() {
+    const font = 'bold 64px Consolas, "Cascadia Mono", "Lucida Console", "Courier New", monospace';
+    const m = document.createElement('canvas');
+    m.width = TILE_W; m.height = TILE_H;
+    const mc = m.getContext('2d', { willReadFrequently: true });
+    const measured = [];
+    for (let c = 33; c < 127; c++) {
+      const ch = String.fromCharCode(c);
+      if ('_`|\\/'.includes(ch)) continue;
+      mc.clearRect(0, 0, TILE_W, TILE_H);
+      mc.fillStyle = '#fff'; mc.font = font; mc.textAlign = 'center'; mc.textBaseline = 'middle';
+      mc.fillText(ch, TILE_W * .5, TILE_H * .53);
+      const d = mc.getImageData(0, 0, TILE_W, TILE_H).data;
+      let sum = 0;
+      for (let i = 3; i < d.length; i += 4) sum += d[i];
+      measured.push({ ch, sum });
+    }
+    measured.sort((a, b) => a.sum - b.sum);
+    const maxInk = measured[measured.length - 1].sum || 1;
+    const rampA = [' '], rampB = [' '];
+    const used = new Set();
+    for (let l = 1; l < RAMP; l++) {
+      const target = Math.pow(l / (RAMP - 1), .85) * maxInk;
+      const byDist = measured.filter((g) => !used.has(g.ch)).sort((a, b) => Math.abs(a.sum - target) - Math.abs(b.sum - target));
+      rampA.push(byDist[0].ch); used.add(byDist[0].ch);
+      rampB.push((byDist[1] || byDist[0]).ch); used.add((byDist[1] || byDist[0]).ch);
+    }
+    const chars = [...rampA, ...rampB, ...MARKS];
+    const core = document.createElement('canvas'), halo = document.createElement('canvas');
+    core.width = halo.width = TILE_W * NG;
+    core.height = halo.height = TILE_H;
+    const cc = core.getContext('2d', { willReadFrequently: true });
+    const hc = halo.getContext('2d', { willReadFrequently: true });
+    for (const ctx of [cc, hc]) { ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = font; }
+    for (let i = 0; i < NG; i++) {
+      const ch = chars[i] || ' ';
+      if (ch === ' ') continue;
+      const cx = i * TILE_W + TILE_W * .5, cy = TILE_H * .53;
+      cc.save(); cc.beginPath(); cc.rect(i * TILE_W + 1, 1, TILE_W - 2, TILE_H - 2); cc.clip();
+      cc.fillStyle = '#fff'; cc.fillText(ch, cx, cy);
+      cc.restore();
+      hc.save(); hc.beginPath(); hc.rect(i * TILE_W + 1, 1, TILE_W - 2, TILE_H - 2); hc.clip();
+      hc.shadowColor = 'rgba(255,255,255,1)'; hc.shadowBlur = 11.5;
+      hc.fillStyle = 'rgba(255,255,255,.96)'; hc.fillText(ch, cx, cy); hc.fillText(ch, cx, cy);
+      hc.restore();
+    }
+    const cd = cc.getImageData(0, 0, core.width, core.height).data;
+    const hd = hc.getImageData(0, 0, halo.width, halo.height).data;
+    const packed = new Uint8Array(cd.length);
+    for (let p = 0; p < cd.length; p += 4) { packed[p] = cd[p + 3]; packed[p + 1] = hd[p + 3]; packed[p + 3] = 255; }
+    makeTex(5, core.width, core.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, packed, gl.LINEAR_MIPMAP_LINEAR, gl.CLAMP_TO_EDGE);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    api.ramp = [rampA.join(''), rampB.join('')];
+  })();
+
+  // ------------------------------------------------------------------ lienzo y FBO
+  let W = 0, H = 0, cw = 6, ch = 8, cols = 0, rows = 0;
+  let fboScene = null, fboBloomA = null, fboBloomB = null;
+  function makeFBO(unit, w, h) {
+    const tex = makeTex(unit, w, h, extFloat ? gl.RGBA16F : gl.RGBA8, gl.RGBA, extFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+                        null, gl.LINEAR, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+  function dropFBO(o) { if (o) { gl.deleteFramebuffer(o.fbo); gl.deleteTexture(o.tex); } }
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(2, Math.round(window.innerWidth * dpr)), h = Math.max(2, Math.round(window.innerHeight * dpr));
+    if (w === W && h === H) return;
+    W = w; H = h;
+    canvas.width = W; canvas.height = H;
+    ch = Math.max(6, Math.round(H / 270));          // 8 px a 2160, 6 px a 1080
+    cw = Math.max(5, Math.round(ch * .75));
+    cols = Math.ceil(W / cw); rows = Math.ceil(H / ch);
+    dropFBO(fboScene); dropFBO(fboBloomA); dropFBO(fboBloomB);
+    fboScene = makeFBO(3, cols, rows);
+    const bw = Math.max(2, cols >> 1), bh = Math.max(2, rows >> 1);
+    fboBloomA = makeFBO(4, bw, bh);
+    fboBloomB = makeFBO(4, bw, bh);
+    Object.assign(stats, { width: W, height: H, cols, rows });
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ------------------------------------------------------------------ mouse, estela y agujero negro (Carbon)
+  const mouse = { x: .5, y: .5, tx: .5, ty: .5, active: 0, init: false };
+  const MAX_WAVES = 4, wavesBuf = new Float32Array(MAX_WAVES * 4), waveAge = new Float32Array(MAX_WAVES);
+  let nextWave = 0;
+  const MAX_METEORS = 4, meteorsBuf = new Float32Array(MAX_METEORS * 4);
+  const meteors = Array.from({ length: MAX_METEORS }, () => ({ on: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1 }));
+  let meteorTimer = state.meteor === '1' ? .3 : 5 + Math.random() * 5, meteorCool = 0, shower = 0, showerT = 0;
+  const MAX_TRAIL = 48, trailBuf = new Float32Array(MAX_TRAIL * 4);
+  const trail = Array.from({ length: MAX_TRAIL }, () => ({ on: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 2, tier: 1, seed: .5 }));
+  let trailHead = 0, trailAcc = 0;
+  const BH_MAX = num('bh', 0.085);                    // radio de la sombra al máximo, en alturas de pantalla
+  const bh = { holding: false, hold: 0, x: .5, y: .5, radius: 0, alpha: 0, spin: 0, phase: 'idle',
+               evapT: 0, evapLen: 3.0, evapR0: 0, waveR: 0, waveAmp: 0, kickCool: 0 };
+
+  function spawnTrail(x, y, vx, vy, speed) {
+    const p = trail[trailHead];
+    trailHead = (trailHead + 1) % MAX_TRAIL;
+    const spread = 0.010 + Math.min(0.022, speed * 0.25);
+    p.on = true;
+    p.x = x + (Math.random() - .5) * spread;
+    p.y = y + (Math.random() - .5) * spread;
+    p.vx = vx * 0.16 + (Math.random() - .5) * 0.028;
+    p.vy = vy * 0.16 + (Math.random() - .5) * 0.028;
+    p.life = 0;
+    p.max = 1.6 + Math.random() * 1.3;
+    p.seed = clamp(Math.random(), .02, .98);
+    const r = Math.random();
+    p.tier = r > .72 ? 3 : (r > .40 ? 2 : 1);
+  }
+  function pointerMove(cx, cy) {
+    if (!state.mouse) return;
+    const nx = cx / Math.max(1, window.innerWidth), ny = 1 - cy / Math.max(1, window.innerHeight);
+    if (!mouse.init) {
+      mouse.init = true;
+      mouse.x = mouse.tx = nx; mouse.y = mouse.ty = ny;
+    } else {
+      const dx = nx - mouse.tx, dy = ny - mouse.ty, dist = Math.hypot(dx, dy);
+      trailAcc += dist * 150;
+      const count = Math.min(6, Math.floor(trailAcc));
+      if (count > 0) {
+        trailAcc -= count;
+        for (let i = 0; i < count; i++) {
+          const f = (i + 1) / count;
+          spawnTrail(mouse.tx + dx * f, mouse.ty + dy * f, dx * 16, dy * 16, dist * 16);
+        }
+      }
+      mouse.tx = nx; mouse.ty = ny;
+    }
+    mouse.active = 1;
+  }
+  function spawnWave(x, y, strength) {
+    const i = nextWave;
+    nextWave = (nextWave + 1) % MAX_WAVES;
+    wavesBuf[i * 4] = x; wavesBuf[i * 4 + 1] = y; wavesBuf[i * 4 + 2] = .005; wavesBuf[i * 4 + 3] = strength;
+    waveAge[i] = .001;
+  }
+  let downStamp = -1e3, upStamp = -1e3;
+  function pressDown(cx, cy, stamp) {
+    if (!state.mouse || Math.abs(stamp - downStamp) < 30) return;   // el mismo clic llega por pointer y por mouse
+    downStamp = stamp;
+    pointerMove(cx, cy);
+    bh.holding = true;
+    bh.hold = 0;
+    if (bh.alpha < .08) { bh.x = mouse.tx; bh.y = mouse.ty; }
+  }
+  function pressUp(stamp) {
+    if (Math.abs(stamp - upStamp) < 30) return;
+    upStamp = stamp;
+    if (!bh.holding) return;
+    bh.holding = false;
+    if (bh.hold < .19 && bh.radius < .012) {
+      bh.radius = 0; bh.alpha = 0; bh.phase = 'idle';
+      spawnWave(mouse.tx, mouse.ty, 1);                 // clic corto: onda gravitacional
+    } else if (bh.radius > .003) {
+      bh.phase = 'evaporating';                         // al soltar se evapora y deja una onda
+      bh.evapT = 0;
+      bh.evapR0 = bh.radius;
+      bh.waveR = bh.radius * 1.1;
+      bh.waveAmp = Math.min(1, bh.radius / BH_MAX);
+    }
+  }
+  window.addEventListener('pointermove', (e) => pointerMove(e.clientX, e.clientY), { passive: true });
+  window.addEventListener('mousemove', (e) => pointerMove(e.clientX, e.clientY), { passive: true });
+  window.addEventListener('pointerdown', (e) => { if (e.button === 0 || e.button === undefined) pressDown(e.clientX, e.clientY, e.timeStamp); }, { passive: true });
+  window.addEventListener('mousedown', (e) => { if (e.button === 0) pressDown(e.clientX, e.clientY, e.timeStamp); }, { passive: true });
+  window.addEventListener('pointerup', (e) => pressUp(e.timeStamp), { passive: true });
+  window.addEventListener('mouseup', (e) => pressUp(e.timeStamp), { passive: true });
+  window.addEventListener('pointercancel', (e) => pressUp(e.timeStamp), { passive: true });
+  window.addEventListener('blur', () => { if (bh.holding) pressUp(performance.now()); });
+
+  // ------------------------------------------------------------------ música
+  // Base: la de Fable (tres bandas con ganancia automática y envolventes). Encima: golpes, energía de la
+  // sección, subidas (tensión), drops y silencios, que mueven la forma además del brillo.
+  const MIX = { tope: 1.45 };
+  const FLASH = 0;                                     // destello parejo de toda la pantalla: apagado; la luz del golpe va al disco interior
+  const agc = { b: { pk: 0, av: 0 }, m: { pk: 0, av: 0 }, t: { pk: 0, av: 0 } };
+  function agcStep(st, raw, dt, sub) {
+    st.pk = raw > st.pk ? st.pk + (raw - st.pk) * (1 - Math.exp(-dt / .08)) : st.pk * Math.exp(-dt / 7);
+    st.av += (raw - st.av) * (1 - Math.exp(-dt / 1.6));
+    if (st.pk < .004) return 0;                         // silencio: no se amplifica el ruido
+    const gate = Math.min(1, (st.pk - .004) / .010);
+    let n = (raw - sub * st.av) / st.pk;
+    n /= 1 - sub * .4;
+    return clamp(n, 0, 1) * gate;
+  }
+  const au = { rawB: 0, rawM: 0, rawT: 0, stamp: -1e9 };
+  function onAudio(a) {
+    if (!a || a.length < 128) return;
+    let b = 0, t = 0, m = 0, i;
+    for (i = 0; i < 4; i++) b += a[i] + a[64 + i];
+    for (i = 24; i < 56; i++) t += a[i] + a[64 + i];
+    for (i = 6; i < 22; i++) m += a[i] + a[64 + i];
+    au.rawM = Math.min(1, m / 32 * 2.2);
+    au.rawB = Math.min(1, b / 8 * 1.4);
+    au.rawT = Math.min(1, t / 64 * 3.2);
+    au.stamp = performance.now();
+  }
+  if (window.wallpaperRegisterAudioListener) window.wallpaperRegisterAudioListener(onAudio);
+
+  const mus = {
+    bass: 0, mid: 0, treb: 0, lag: 0, bHold: 0, bHoldT: 0,
+    hit: false, armed: true, hitAge: 9, kick: 0,
+    lvlS: 0, lvlQ: 0, lvlL: 0, pkL: 0, hiS: 0, hiL: 0, kickMem: 0, sinceKick: 9,
+    energy: 0, tension: 0, tensionAge: 0, tensPhase: 0, drop: 0, dropCool: 0, quiet: 1, quietT: 9, wasLoud: 0,
+    c1r: 9, c1a: 0, c1v: 1.25, c2r: 9, c2a: 0, c2v: 1.25, shockR: 9, shockA: 0,
+    scale: 0, scaleV: 0, seaFlow: 0, seaSide: 0, tAud: num('at', 0),
+  };
+  function newCrest(amp, speed) {
+    mus.c2r = mus.c1r; mus.c2a = mus.c1a; mus.c2v = mus.c1v;
+    mus.c1r = .03; mus.c1a = amp; mus.c1v = speed;
+  }
+  // Canción de demo (?audio=demo), 32 s en bucle: base, corte, subida sin bombo, silencio y drop.
+  function demoSong(t) {
+    const u = ((t % 32) + 32) % 32;
+    let b = 0, m = 0, h = 0;
+    const kick = (rate, amp) => { const f = (u * rate) % 1; return Math.pow(Math.max(0, 1 - f * 2.6), 2) * amp; };
+    const hat = (rate, amp) => { const f = (u * rate + .5) % 1; return Math.pow(1 - f, 5) * amp; };
+    if (u < 14) {                    // base
+      b = kick(1.75, .75 + .25 * Math.sin(t * .4)) + .10;
+      h = .16 + .14 * Math.sin(t * .63) + hat(3.5, .40);
+      m = .32 + .26 * Math.sin(t * .41 + 1.2);
+    } else if (u < 16) {             // corte
+      const f = (u - 14) / 2;
+      m = .10 * (1 - f); h = .03;
+    } else if (u < 22) {             // subida: sin bombo, redoble que se acelera y medios que crecen
+      const f = (u - 16) / 6;
+      const roll = (Math.pow(f, 1.6) * 30 + f * 6) % 1;
+      m = .18 + .55 * f + .12 * Math.pow(1 - roll, 3);
+      h = .10 + .50 * f * Math.pow(1 - roll, 4) + .12 * f;
+      b = .03;
+    } else if (u < 22.45) {          // el aire antes del drop
+      b = m = h = .005;
+    } else {                         // drop
+      b = kick(1.75, 1.0) + .14;
+      h = .24 + hat(3.5, .50) + .10 * Math.abs(Math.sin(t * 11));
+      m = .52 + .22 * Math.sin(t * .9);
+    }
+    return [b * state.vol, m * state.vol, h * state.vol];
+  }
+  function stepMusic(dt, now) {
+    mus.tAud += dt;
+    let bR = 0, mR = 0, tR = 0;
+    if (state.audioDemo) [bR, mR, tR] = demoSong(mus.tAud);
+    else if (now - au.stamp < 1000) { bR = au.rawB; mR = au.rawM; tR = au.rawT; }
+    const rawSum = bR * .5 + mR * .3 + tR * .2;
+    // ganancia automática por banda: reacciona igual con el volumen bajo o alto
+    let bN = agcStep(agc.b, bR, dt, .75), mN = agcStep(agc.m, mR, dt, .60), tN = agcStep(agc.t, tR, dt, .60);
+    const gM = state.musica / 100;
+
+    // golpe de graves: flanco de subida con histéresis
+    mus.hitAge += dt;
+    mus.sinceKick += dt;
+    mus.hit = false;
+    if (mus.armed && bN > .55 && mus.hitAge > .16) { mus.hit = gM > 0; mus.armed = false; mus.hitAge = 0; }
+    else if (bN < .30) mus.armed = true;
+
+    // sección: nivel corto contra nivel largo y contra el pico de los últimos ~45 s
+    mus.lvlS += (rawSum - mus.lvlS) * (1 - Math.exp(-dt / .35));
+    mus.lvlQ += (rawSum - mus.lvlQ) * (1 - Math.exp(-dt / .12));
+    mus.lvlL += (rawSum - mus.lvlL) * (1 - Math.exp(-dt / 8));
+    mus.pkL = Math.max(mus.lvlS, mus.pkL * Math.exp(-dt / 45));
+    const present = mus.pkL > .004 ? mus.lvlS / mus.pkL : 0;
+    mus.energy += (clamp((present - .25) / .65, 0, 1) - mus.energy) * (1 - Math.exp(-dt / 1.2));
+    const hi = (mN + tN) * .5;
+    mus.hiS += (hi - mus.hiS) * (1 - Math.exp(-dt / .5));
+    mus.hiL += (hi - mus.hiL) * (1 - Math.exp(-dt / 6));
+    mus.kickMem *= Math.exp(-dt / 15);
+    // silencio
+    if (mus.pkL <= .004 || mus.lvlQ < mus.pkL * .09) mus.quietT += dt; else mus.quietT = 0;
+    const quietNow = mus.quietT > .55 ? 1 : 0;
+    if (quietNow && !mus.quiet && mus.wasLoud > .3 && gM > 0) newCrest(.45 * gM, .55);   // la música se va: una exhalación lenta
+    mus.quiet = quietNow;
+    mus.wasLoud += ((present > .35 ? 1 : 0) - mus.wasLoud) * (1 - Math.exp(-dt / 2));
+    // subida: el bombo calla mientras medios y agudos siguen o crecen; la tensión se acumula
+    const building = !quietNow && mus.kickMem > .12 && mus.sinceKick > .9 && mus.hiS > .10 && mus.hiS >= mus.hiL * .85;
+    if (building && mus.tensionAge < 12) { mus.tension = Math.min(1, mus.tension + dt / 3.6); mus.tensionAge += dt; }
+    else { mus.tension = Math.max(0, mus.tension - dt / (building ? 4 : 1.6)); if (mus.tension <= 0) mus.tensionAge = 0; }
+    mus.tensPhase = (mus.tensPhase + dt * (.9 + 2.6 * mus.tension)) % 1;
+    // drop: un golpe fuerte que llega tras una subida o tras un silencio, o un salto grande de nivel
+    mus.dropCool = Math.max(0, mus.dropCool - dt);
+    let dropNow = false;
+    if (mus.hit) {
+      const afterGap = mus.sinceKick > 1.6 && mus.kickMem > .12;
+      const jump = mus.lvlS > mus.lvlL * 1.7 + .01 && mus.kickMem > .3 && mus.lvlL > mus.pkL * .12;   // el arranque de un tema no cuenta
+      if (mus.dropCool <= 0 && (mus.tension > .35 || afterGap || jump)) dropNow = true;
+      mus.kickMem = Math.min(1, mus.kickMem + .22);
+      mus.sinceKick = 0;
+    }
+    if (dropNow) {
+      mus.drop = gM; mus.dropCool = 7; mus.tension = 0; mus.tensionAge = 0;
+      mus.shockR = .02; mus.shockA = gM;
+      mus.scaleV += 1.05 * gM;
+      shower = 3; showerT = 0;
+      if (bh.alpha > .5) { bh.waveR = bh.radius * 1.1; bh.waveAmp = Math.max(bh.waveAmp, .8 * gM); }
+    }
+    mus.drop *= Math.exp(-dt / 1.1);
+    mus.shockR += dt * 1.55;
+    mus.shockA *= Math.exp(-dt / 1.0);
+
+    // escala de la propiedad (0 = nada, 100 = muy marcada) y tope del total
+    bN *= gM; mN *= gM; tN *= gM;
+    const tot = bN + mN + tN;
+    if (tot > MIX.tope) { const sc = MIX.tope / tot; bN *= sc; mN *= sc; tN *= sc; }
+    // envolventes de Fable: ataque de ~35 ms, pico retenido 70 ms y caída corta en graves
+    if (bN >= mus.bHold) { mus.bHold = bN; mus.bHoldT = .07; } else { mus.bHoldT -= dt; if (mus.bHoldT <= 0) mus.bHold = bN; }
+    mus.bass += (mus.bHold - mus.bass) * (1 - Math.exp(-dt / (mus.bHold > mus.bass ? .035 : .15)));
+    mus.treb += (tN - mus.treb) * (1 - Math.exp(-dt / (tN > mus.treb ? .030 : .12)));
+    mus.mid += (mN - mus.mid) * (1 - Math.exp(-dt / (mN > mus.mid ? .12 : .45)));
+    mus.lag += (mus.bass - mus.lag) * (1 - Math.exp(-dt * 5));
+    // cada golpe: una cresta por los brazos, un empujón a la escala y al oleaje
+    const punch = .55 + .45 * mus.energy;
+    if (mus.hit) {
+      newCrest(gM * punch, 1.25);
+      mus.kick = gM * punch;
+      mus.scaleV += .36 * gM * punch;
+      if (bh.alpha > .5 && bh.kickCool <= 0) { spawnWave(bh.x, bh.y, .5 * gM * punch); bh.kickCool = .42; }
+    }
+    mus.kick *= Math.exp(-dt / .13);
+    mus.c1r += dt * mus.c1v; mus.c1a *= Math.exp(-dt * 2.0);
+    mus.c2r += dt * mus.c2v; mus.c2a *= Math.exp(-dt * 2.0);
+    // la galaxia se encoge con la tensión y rebota con cada golpe (resorte amortiguado)
+    const target = -.045 * mus.tension * gM;
+    mus.scaleV += (-(mus.scale - target) * 62 - mus.scaleV * 9.5) * dt;
+    mus.scale += mus.scaleV * dt;
+    mus.seaFlow = (mus.seaFlow + dt * (.9 + 2.4 * mus.bass + 2.5 * mus.drop)) % 256;
+    mus.seaSide = (mus.seaSide + dt * .0416) % 256;
+    bh.kickCool = Math.max(0, bh.kickCool - dt);
+  }
+
+  // ------------------------------------------------------------------ simulación
+  let tSim = num('t', 0), night = 0, nightStamp = -1e9;
+  let scn = state.escena === 'paisaje' ? 1 : 0;
+  const galNow = new Float32Array(5);
+  function computeNight() {
+    let hr = state.hour;
+    if (!Number.isFinite(hr)) { const d = new Date(); hr = d.getHours() + d.getMinutes() / 60; }
+    if (hr >= 21 || hr < 5.5) return 1;
+    if (hr >= 18) return .5 - .5 * Math.cos(((hr - 18) / 3) * Math.PI);
+    if (hr < 8.5) return .5 + .5 * Math.cos(((hr - 5.5) / 3) * Math.PI);
+    return 0;
+  }
+  function spawnMeteor(fromBass) {
+    const m = meteors.find((o) => !o.on);
+    if (!m) return;
+    const a = Math.random(), b = Math.random();
+    m.on = true;
+    m.x = .15 + a * .52;                                // nacen a la izquierda del riel
+    m.y = .70 + b * .24;
+    const dir = a > .46 ? -1 : 1;
+    m.vx = dir * (.29 + b * .16);
+    m.vy = -(.16 + a * .12);
+    m.life = 0;
+    m.max = fromBass ? 1.4 : 1.1;
+  }
+  function simulate(dt, now) {
+    const aspect = W / Math.max(1, H);
+    if (!state.hold) tSim += dt;
+    stepMusic(dt, now);
+
+    const km = 1 - Math.exp(-dt * 10);
+    mouse.x += (mouse.tx - mouse.x) * km;
+    mouse.y += (mouse.ty - mouse.y) * km;
+
+    // la escena cambia suave
+    const ks = 1 - Math.exp(-dt / .9);
+    scn += ((state.escena === 'paisaje' ? 1 : 0) - scn) * ks;
+    if (now - nightStamp > 30000) { nightStamp = now; night = computeNight(); }
+
+    // agujero negro (Carbon): crece mientras se mantiene el clic, llega al tope y se evapora al soltar
+    if (bh.holding) {
+      bh.hold += dt;
+      const follow = 1 - Math.exp(-dt * 7.5);
+      bh.x += (mouse.tx - bh.x) * follow;
+      bh.y += (mouse.ty - bh.y) * follow;
+      if (bh.hold >= .14) {
+        bh.alpha = Math.min(1, bh.alpha + dt * 3.8);
+        bh.radius += (BH_MAX - bh.radius) * (1 - Math.exp(-dt * 1.85));
+        if (bh.radius > BH_MAX * .96) { bh.radius = Math.min(BH_MAX, bh.radius + dt * .004); bh.phase = 'max'; }
+        else bh.phase = 'growing';
+      }
+    } else if (bh.phase === 'evaporating') {
+      bh.evapT += dt;
+      const u = Math.min(1, bh.evapT / bh.evapLen);
+      const rem = 1 - u * u * (3 - 2 * u);
+      bh.radius = bh.evapR0 * rem;
+      bh.alpha = rem;
+      if (u >= 1) {
+        bh.radius = 0; bh.alpha = 0; bh.phase = 'idle';
+        // último suspiro: un puñado de chispas sale despedido
+        for (let i = 0; i < 18; i++) {
+          const a = (i / 18) * TAU + Math.random() * .3, sp = .05 + Math.random() * .09;
+          const p = trail[trailHead];
+          trailHead = (trailHead + 1) % MAX_TRAIL;
+          p.on = true; p.x = bh.x; p.y = bh.y;
+          p.vx = Math.cos(a) * sp / aspect; p.vy = Math.sin(a) * sp;
+          p.life = 0; p.max = .9 + Math.random() * .9; p.seed = clamp(Math.random(), .02, .98); p.tier = 1 + (i % 3);
+        }
+      }
+    } else if (!bh.holding && bh.phase !== 'idle' && bh.radius <= .003) { bh.radius = 0; bh.alpha = 0; bh.phase = 'idle'; }
+    if (bh.alpha > .001) bh.spin = (bh.spin + dt * (2.2 + mus.mid * 3.5)) % (Math.PI * 200);
+    if (bh.waveAmp > .001) { bh.waveR += dt * .36; bh.waveAmp = Math.max(0, bh.waveAmp - dt * .34); }
+    const bhR = bh.radius * (1 + .072 * mus.bass);
+
+    // estela: polvo que deriva, cae en espiral si hay agujero y se apaga
+    let nTrail = 0;
+    trailBuf.fill(0);
+    for (const p of trail) {
+      if (!p.on) continue;
+      p.life += dt;
+      if (p.life >= p.max) { p.on = false; continue; }
+      if (bh.alpha > .05 && bhR > .004) {
+        const dx = (bh.x - p.x) * aspect, dy = bh.y - p.y, r = Math.hypot(dx, dy);
+        if (r < bhR * .98) { p.on = false; continue; }
+        if (r < bhR * 8) {
+          // cae en espiral: el tirón crece al acercarse y la mota no se apaga antes de llegar al horizonte
+          const n = r / bhR, grav = (46 * bhR * bh.alpha) / (n * n + .6), nx = dx / r, ny = dy / r;
+          p.vx += ((nx - ny * .95) * grav) * dt / aspect;
+          p.vy += ((ny + nx * .95) * grav) * dt;
+          if (n < 6) p.life = Math.max(0, p.life - dt * .75);
+        }
+      }
+      const drag = Math.exp(-dt * 1.4);
+      p.vx *= drag; p.vy *= drag;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      const u = p.life / p.max;
+      const alpha = Math.sin(Math.min(1, u * 4.5) * Math.PI * .5) * (1 - u);
+      trailBuf[nTrail * 4] = p.x; trailBuf[nTrail * 4 + 1] = p.y; trailBuf[nTrail * 4 + 2] = p.tier;
+      trailBuf[nTrail * 4 + 3] = Math.floor(alpha * 999) + p.seed;
+      nTrail++;
+    }
+    // ondas del clic
+    for (let i = 0; i < MAX_WAVES; i++) {
+      if (waveAge[i] <= 0) continue;
+      waveAge[i] += dt;
+      wavesBuf[i * 4 + 2] = waveAge[i] * .30;
+      const s0 = wavesBuf[i * 4 + 3];
+      if (waveAge[i] >= 2.6 || s0 <= 0) { waveAge[i] = 0; wavesBuf[i * 4 + 3] = 0; }
+      else wavesBuf[i * 4 + 3] = s0 * Math.exp(-dt / 1.1);
+    }
+    // fugaces: cada tanto, con un golpe fuerte (enfriamiento de 4 a 6 s) y en lluvia corta con un drop
+    meteorCool = Math.max(0, meteorCool - dt);
+    if (mus.hit && mus.bass > .5 && meteorCool <= 0 && state.meteor !== '0') { spawnMeteor(true); meteorCool = 4 + Math.random() * 2; }
+    if (shower > 0) { showerT -= dt; if (showerT <= 0) { spawnMeteor(true); shower--; showerT = .16; meteorCool = 5; } }
+    meteorTimer -= dt;
+    if (meteorTimer <= 0) { if (state.meteor !== '0') spawnMeteor(false); meteorTimer = 7.5 + Math.random() * 5.5; }
+    meteorsBuf.fill(0);
+    const minSky = .182 * scn + .03, tailScale = .20 * (1 + mus.treb * 1.35);
+    for (let i = 0; i < MAX_METEORS; i++) {
+      const m = meteors[i];
+      if (!m.on) continue;
+      m.life += dt;
+      if (m.life >= m.max || m.y < minSky) { m.on = false; continue; }
+      if (bh.alpha > .05 && bhR > .004) {
+        const dx = (bh.x - m.x) * aspect, dy = bh.y - m.y, r = Math.hypot(dx, dy);
+        if (r < bhR * .98) { m.on = false; continue; }
+        const bend = (.075 * bh.alpha) / (r * r + .012);
+        m.vx += (dx / r) * bend * dt / aspect;
+        m.vy += (dy / r) * bend * dt;
+      }
+      m.x += m.vx * dt; m.y += m.vy * dt;
+      const env = Math.sin((m.life / m.max) * Math.PI);
+      meteorsBuf[i * 4] = m.x; meteorsBuf[i * 4 + 1] = m.y;
+      meteorsBuf[i * 4 + 2] = m.vx * tailScale * env; meteorsBuf[i * 4 + 3] = m.vy * tailScale * env;
+    }
+
+    // encuadre de la galaxia: con paisaje, más arriba y más chica; solo espacio, centrada
+    const s = scn * scn * (3 - 2 * scn);
+    const parX = (mouse.x - .5) * .012 + .0045 * Math.sin(tSim * .048), parY = (mouse.y - .5) * .009 + .0027 * Math.sin(tSim * .073);
+    galNow[0] = .468 + (.452 - .468) * s - parX * .5 / aspect;
+    galNow[1] = .512 + (.604 - .512) * s - parY * .5;
+    galNow[2] = (.77 + (.72 - .77) * s) * (1 + mus.scale);
+    galNow[3] = 1.42 + (1.52 - 1.42) * s;
+    galNow[4] = .421 + (.355 - .421) * s;
+    return { bhR, nTrail, parX, parY };
+  }
+
+  // ------------------------------------------------------------------ dibujo
+  const QN = 4;
+  const queries = extTimer ? Array.from({ length: QN }, () => gl.createQuery()) : null;
+  const qBusy = new Uint8Array(QN);
+  let qHead = 0, gpuAcc = 0, gpuN = 0;
+  const rotM = new Float32Array(4), rotC = new Float32Array(4);
+  function setRot(m, a) { m[0] = m[3] = Math.cos(a); m[1] = Math.sin(a); m[2] = -m[1]; }
+
+  function render(sim) {
+    let q = -1;
+    if (queries) {
+      const disjoint = gl.getParameter(extTimer.GPU_DISJOINT_EXT);
+      for (let i = 0; i < QN; i++) {
+        if (!qBusy[i]) continue;
+        if (disjoint) { qBusy[i] = 0; continue; }
+        if (gl.getQueryParameter(queries[i], gl.QUERY_RESULT_AVAILABLE)) {
+          gpuAcc += gl.getQueryParameter(queries[i], gl.QUERY_RESULT) / 1e6;
+          gpuN++;
+          qBusy[i] = 0;
+        }
+      }
+      if (!qBusy[qHead]) { q = qHead; gl.beginQuery(extTimer.TIME_ELAPSED_EXT, queries[q]); qBusy[q] = 1; qHead = (qHead + 1) % QN; }
+    }
+    const tw = tSim % 3600;
+    const flash = FLASH * mus.bass * (1 - .12 * (1 - scn));
+    const shockA = mus.shockA, gatherA = mus.tension * .9 * (state.musica / 100);
+
+    // pasada 1: escena por celda
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboScene.fbo);
+    gl.viewport(0, 0, cols, rows);
+    gl.useProgram(pScene.prog);
+    let u = pScene.loc;
+    gl.uniform1i(u.uNoise, 0);
+    gl.uniform1i(u.uDisc, 1);
+    gl.uniform1i(u.uDiscMip, 2);
+    gl.uniform2f(u.uRes, W, H);
+    gl.uniform2f(u.uCell, cw, ch);
+    gl.uniform2f(u.uGrid, cols, rows);
+    gl.uniform1f(u.uT, tw);
+    const da = tSim * TAU / 900;
+    gl.uniform4f(u.uDrift, .9 * Math.cos(da), .9 * Math.sin(da), mus.seaSide, mus.seaFlow);
+    setRot(rotM, (tSim * .055) % TAU);
+    setRot(rotC, (tSim * .176) % TAU);
+    gl.uniformMatrix2fv(u.uRot, false, rotM);
+    gl.uniformMatrix2fv(u.uRotCore, false, rotC);
+    gl.uniform1f(u.uNight, night);
+    gl.uniform1f(u.uScn, scn);
+    gl.uniform1f(u.uTilt, galNow[4]);
+    gl.uniform1f(u.uView, state.view);
+    gl.uniform4f(u.uGal, galNow[0], galNow[1], galNow[2], galNow[3]);
+    gl.uniform3f(u.uMouse, mouse.x, mouse.y, mouse.active);
+    gl.uniform2f(u.uPar, sim.parX, sim.parY);
+    gl.uniform4f(u.uAudio, mus.bass, mus.mid, mus.treb, flash);
+    gl.uniform4f(u.uMus, mus.kick, mus.tension * (state.musica / 100), mus.drop, mus.energy);
+    gl.uniform4f(u.uBeat, mus.c1r, mus.c1a, mus.c2r, mus.c2a);
+    gl.uniform4f(u.uShock, mus.shockR, shockA, mus.tensPhase, gatherA);
+    gl.uniform2f(u.uLag, mus.lag, Math.sin(tSim * .51) * .7 + Math.sin(tSim * .94) * .3);
+    gl.uniform4f(u.uBh, bh.x, bh.y, bh.radius, bh.alpha);
+    gl.uniform4f(u.uBhExtra, bh.spin, sim.bhR, bh.waveR, bh.waveAmp);
+    gl.uniform4fv(u.uWaves, wavesBuf);
+    gl.uniform4fv(u.uMeteors, meteorsBuf);
+    gl.uniform4fv(u.uTrail, trailBuf);
+    gl.uniform1i(u.uTrailCount, sim.nTrail);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // pasada 2: resplandor
+    gl.useProgram(pBloom.prog);
+    u = pBloom.loc;
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, fboScene.tex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboBloomA.fbo);
+    gl.viewport(0, 0, fboBloomA.w, fboBloomA.h);
+    gl.uniform1i(u.uTex, 3);
+    gl.uniform2f(u.uInv, 1 / fboBloomA.w, 1 / fboBloomA.h);
+    gl.uniform2f(u.uDir, 1 / fboBloomA.w, 0);
+    gl.uniform1f(u.uThreshold, .42);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboBloomB.fbo);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, fboBloomA.tex);
+    gl.uniform1i(u.uTex, 4);
+    gl.uniform2f(u.uDir, 0, 1 / fboBloomB.h);
+    gl.uniform1f(u.uThreshold, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // pasada 3: glifos a resolución nativa
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(pAscii.prog);
+    u = pAscii.loc;
+    gl.bindTexture(gl.TEXTURE_2D, fboBloomB.tex);
+    gl.uniform1i(u.uScene, 3);
+    gl.uniform1i(u.uBloom, 4);
+    gl.uniform1i(u.uAtlas, 5);
+    gl.uniform2f(u.uRes, W, H);
+    gl.uniform2f(u.uCell, cw, ch);
+    gl.uniform2f(u.uGrid, cols, rows);
+    gl.uniform4f(u.uBh, bh.x, bh.y, bh.radius, bh.alpha);
+    gl.uniform4f(u.uBhExtra, bh.spin, sim.bhR, bh.waveR, bh.waveAmp);
+    gl.uniform4fv(u.uWaves, wavesBuf);
+    gl.uniform4f(u.uGal, galNow[0], galNow[1], galNow[2], galNow[3]);
+    gl.uniform1f(u.uTilt, galNow[4]);
+    gl.uniform4f(u.uBeat, mus.c1r, mus.c1a, mus.c2r, mus.c2a);
+    gl.uniform4f(u.uShock, mus.shockR, shockA, mus.tensPhase, gatherA);
+    gl.uniform4f(u.uFx, mus.bass, mus.treb, mus.tension * (state.musica / 100), mus.kick);
+    gl.uniform1f(u.uT, tw);
+    // sin paneles se ve más luz: se compensa; en la subida la escena contiene el aliento
+    // medios, agudos y drop cambian color, chispa y movimiento; la luz total la suben solo los graves
+    gl.uniform1f(u.uExposure, EXPOSURE * .955 * (1 - .09 * mus.tension * (state.musica / 100)) * (1 - .10 * mus.mid - .03 * mus.treb - .14 * mus.drop));
+    gl.uniform1f(u.uNight, night);
+    gl.uniform1f(u.uLod, Math.max(0, Math.log2(TILE_W / cw)));
+    gl.uniform1f(u.uInk, 1 / cw);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (q >= 0) gl.endQuery(extTimer.TIME_ELAPSED_EXT);
+  }
+  const EXPOSURE = num('exp', 2.70);
+
+  // ------------------------------------------------------------------ bucle
+  let raf = 0, lastTick = 0, lastRender = 0, debt = 0, statT0 = 0, statN = 0;
+  let latchFn = null, frozen = false;
+  function loop(now) {
+    if (state.paused || state.hidden) { raf = 0; return; }
+    raf = requestAnimationFrame(loop);
+    // el reloj del anfitrión puede reiniciarse: un salto hacia atrás cuenta como cero
+    const tick = clamp(now - lastTick, 0, 100);
+    lastTick = now;
+    debt += tick;
+    const step = 1000 / targetFps();
+    if (debt < step - 1.2) return;
+    debt = Math.min(step, debt - step);
+    const elapsed = clamp(now - lastRender, 1, 100);
+    lastRender = now;
+    const sim = simulate(frozen ? 0 : elapsed / 1000, now);
+    render(sim);
+    stats.frames++;
+    statN++;
+    if (latchFn && !frozen) { try { if (latchFn(api.probe())) frozen = true; } catch { latchFn = null; } }
+    if (now - statT0 >= 1000) {
+      stats.fps = Number((statN * 1000 / (now - statT0)).toFixed(1));
+      stats.frameMs = Number(((now - statT0) / Math.max(1, statN)).toFixed(2));
+      if (gpuN) stats.gpuMs = Number((gpuAcc / gpuN).toFixed(3));
+      gpuAcc = 0; gpuN = 0; statN = 0; statT0 = now;
+      if (state.debug) {
+        dbg.textContent =
+          'ASCII galaxia fusion | ' + state.modo + ' (' + targetFps() + ' FPS) | ' + state.escena + '\n' +
+          stats.fps.toFixed(1) + ' FPS | GPU ' + (stats.gpuMs < 0 ? 'n/d' : stats.gpuMs.toFixed(2) + ' ms') + ' | ' +
+          W + 'x' + H + ' | celdas ' + cols + 'x' + rows + ' de ' + cw + 'x' + ch + ' px\n' +
+          'graves ' + mus.bass.toFixed(2) + ' medios ' + mus.mid.toFixed(2) + ' agudos ' + mus.treb.toFixed(2) +
+          ' | energia ' + mus.energy.toFixed(2) + ' tension ' + mus.tension.toFixed(2) + ' drop ' + mus.drop.toFixed(2) +
+          (mus.quiet ? ' | silencio' : '') + '\n' +
+          'agujero ' + bh.phase + ' | noche ' + night.toFixed(2);
+      }
+    }
+  }
+  function sync() {
+    const stop = state.paused || state.hidden;
+    if (stop && raf) { cancelAnimationFrame(raf); raf = 0; }
+    else if (!stop && !raf) {
+      const now = performance.now();
+      lastTick = lastRender = statT0 = now;
+      debt = 0; statN = 0;
+      raf = requestAnimationFrame(loop);
+    }
+  }
+
+  window.wallpaperPropertyListener = {
+    applyUserProperties(props) {
+      if (!props) return;
+      if (props.modo && !forced.modo) state.modo = String(props.modo.value).toLowerCase() === 'ahorro' ? 'ahorro' : 'ultra';
+      if (props.escena && !forced.escena) state.escena = String(props.escena.value).toLowerCase() === 'espacio' ? 'espacio' : 'paisaje';
+      if (props.musica && !forced.musica && Number.isFinite(Number(props.musica.value))) state.musica = clamp(Number(props.musica.value), 0, 100);
+    },
+    setPaused(p) { state.paused = !!p; sync(); },
+  };
+  document.addEventListener('visibilitychange', () => { state.hidden = document.hidden; sync(); });
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); state.paused = true; sync(); });
+  canvas.addEventListener('webglcontextrestored', () => location.reload());
+
+  if (state.debug) dbg.style.display = 'block';
+  api.probe = () => ({ bass: mus.bass, mid: mus.mid, treb: mus.treb, kick: mus.kick, hit: mus.hit, hitAge: mus.hitAge, energy: mus.energy,
+    tension: mus.tension, drop: mus.drop, quiet: mus.quiet, lvlS: mus.lvlS, pkL: mus.pkL, hiS: mus.hiS, hiL: mus.hiL, kickMem: mus.kickMem, sinceKick: mus.sinceKick, shockR: mus.shockR, c1r: mus.c1r, scale: mus.scale, tAud: mus.tAud, tSim,
+    bh: bh.phase, bhRadius: bh.radius, bhAlpha: bh.alpha, waveAmp: bh.waveAmp, trail: trail.filter((p) => p.on).length,
+    meteors: meteors.filter((m) => m.on).length, met: Array.from(meteorsBuf), night, frozen, scn });
+  api.mus = mus;                                       // para aislar en las capturas qué mueve cada banda
+  api.latch = (fn) => { frozen = false; latchFn = typeof fn === 'function' ? fn : null; };
+  api.freeze = (v) => { frozen = !!v; latchFn = null; };
+  api.seek = (t) => { tSim = +t || 0; };
+  api.step = (dt) => {                                 // avanza a mano, en pasos de 1/60 s (capturas)
+    frozen = true; latchFn = null;
+    const n = Math.max(1, Math.round((+dt || 0) * 60)), now = performance.now();
+    let sim = null;
+    for (let i = 0; i < n; i++) sim = simulate((+dt || 0) / n, now);
+    render(sim);
+  };
+
+  sync();
+})();
+</script>
+</body>
+</html>
